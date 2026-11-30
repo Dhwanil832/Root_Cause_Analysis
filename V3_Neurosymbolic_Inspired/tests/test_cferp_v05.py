@@ -44,8 +44,9 @@ def claim(cid, text, **extra):
 
 
 def review_assignment(wf, created):
-    worker = next(a for a in created if a.role == Role.EVIDENCE_WORKER)
+    worker = next(a for a in created if a.role == Role.EVIDENCE_WORKER and "N1" in a.need_ids)
     wf.start_assignment(worker.assignment_id)
+    worker = wf.assignments[worker.assignment_id]  # refreshed as it started
     link = {"claim_id": "V", "need_ids": ["N1"], "material_id": "DOC-1", "material_version": "v1",
             "passage_id": "p1", "exact_text": PASSAGE, "start_offset": 0, "end_offset": len(PASSAGE)}
     reviewers = wf.submit_worker_result(RoleResult("EW-1", worker.assignment_id, Role.EVIDENCE_WORKER,
@@ -95,9 +96,9 @@ class AssessorGetsEachPart(unittest.TestCase):
                      "kind": "incident_observation", "modality": "asserted", "scope": "incident",
                      "timing": "incident"}
         compared = {"parts": [
-            {"part_id": parts[0]["part_id"], "findings": [finding("does_not_address")]},
-            {"part_id": parts[1]["part_id"], "findings": [finding("supports")]},
-            {"part_id": parts[2]["part_id"], "findings": [finding("supports")]}]}
+            {"part_id": parts[0]["part_id"], "about_what_was_recorded": False, "findings": [finding("does_not_address")]},
+            {"part_id": parts[1]["part_id"], "about_what_was_recorded": False, "findings": [finding("supports")]},
+            {"part_id": parts[2]["part_id"], "about_what_was_recorded": False, "findings": [finding("supports")]}]}
         versions = FixedVersions(self.task.case_snapshot_id, self.task.board_version, {"DOC-1": "v1"})
         result = Hera1Engine(ScriptedModel([{"statements": [statement]}, compared]), versions).run(self.task)
         self.wf.submit_assessor_result(hera_result_to_cferp(result, self.task, self.review))
@@ -130,14 +131,23 @@ class StatusView(unittest.TestCase):
         self.assertEqual(board_status(board, origins={})["denial_conflicts"],
                          [{"material_id": "E05", "passage_id": "p7", "claims": ["DOWN", "UP"]}])
 
-    def test_origins_come_from_the_materials_text_when_not_given(self):
+    def test_origins_come_from_the_sentences_intake_recorded_when_not_given(self):
+        recap = {"material_id": "E16", "content": "Prepared from workshop record VAL-17.",
+                 "metadata": {"origin_statements": [
+                     {"quote": "Prepared from workshop record VAL-17.", "identifiers": ["VAL-17"]}]}}
         board = {"claims": [{"claim_id": "C", "text": "seepage at closed"}],
-                 "materials": [{"material_id": "E08", "content": "Workshop tag VAL-17. Seepage at closed."},
-                               {"material_id": "E16", "content": "Prepared from workshop record VAL-17."}],
+                 "materials": [{"material_id": "E08", "content": "Workshop tag VAL-17. Seepage at closed."}, recap],
                  "assessments": [{"claim_id": "C", "material_id": m, "effect": "supports"} for m in ("E08", "E16")]}
         view = board_status(board)
         self.assertEqual(view["origins"], {"E16": "E08"})
         self.assertEqual(view["claims"]["C"]["independent_sources"], 1)
+
+    def test_code_does_not_read_origins_from_text_on_its_own(self):
+        board = {"claims": [{"claim_id": "C", "text": "seepage at closed"}],
+                 "materials": [{"material_id": "E08", "content": "Workshop tag VAL-17. Seepage at closed."},
+                               {"material_id": "E16", "content": "Prepared from workshop record VAL-17."}],
+                 "assessments": [{"claim_id": "C", "material_id": m, "effect": "supports"} for m in ("E08", "E16")]}
+        self.assertEqual(board_status(board)["origins"], {})
 
 
 if __name__ == "__main__":

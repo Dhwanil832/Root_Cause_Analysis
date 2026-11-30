@@ -52,9 +52,11 @@ _FINDING_FIELDS: dict[str, Any] = {
 COMPARE_STATEMENTS_SCHEMA: dict[str, Any] = {
     "type": "object", "additionalProperties": False, "required": ["parts"],
     "properties": {"parts": {"type": "array", "items": {
-        "type": "object", "additionalProperties": False, "required": ["part_id", "findings"],
+        "type": "object", "additionalProperties": False,
+        "required": ["part_id", "about_what_was_recorded", "findings"],
         "properties": {
             "part_id": {"type": "string"},
+            "about_what_was_recorded": {"type": "boolean"},
             "findings": {"type": "array", "items": {
                 "type": "object", "additionalProperties": False,
                 "required": list(_FINDING_FIELDS), "properties": _FINDING_FIELDS,

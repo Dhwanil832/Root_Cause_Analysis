@@ -22,6 +22,14 @@ class WorkerConfig:
     grade_candidates: bool = True
     min_grade: int = 2
     max_assessed_per_slot: int = 6
+    # "search": the model writes queries, word search shortlists passages, the
+    # model grades the shortlist. "read": the model reads every available
+    # passage for the assignment's questions (no word gate). Read mode falls back
+    # to search when the passages need more than max_read_calls calls of at most
+    # read_budget_tokens each.
+    retrieval_mode: str = "search"
+    read_budget_tokens: int = 12_000
+    max_read_calls: int = 4
 
     def __post_init__(self) -> None:
         if not self.channels or any(c not in {"exact", "lexical", "bm25", "semantic", "hybrid"} for c in self.channels):
@@ -39,6 +47,10 @@ class WorkerConfig:
             raise ValueError("max_request_calls cannot be negative")
         if self.min_grade not in {1, 2, 3}:
             raise ValueError("min_grade must be 1, 2 or 3")
+        if self.retrieval_mode not in {"search", "read"}:
+            raise ValueError("retrieval_mode must be search or read")
+        if self.read_budget_tokens < 500 or self.max_read_calls < 1:
+            raise ValueError("read_budget_tokens must be at least 500 and max_read_calls positive")
         if self.max_followup_plans not in {0, 1}:
             raise ValueError("max_followup_plans must be 0 or 1 to keep refinement bounded")
 

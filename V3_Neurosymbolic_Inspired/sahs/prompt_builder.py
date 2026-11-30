@@ -15,10 +15,21 @@ STRICT_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "required": [
         "schema_version", "proposed_propositions", "proposed_rules",
-        "clarification_items", "information_gaps",
+        "clarification_items", "information_gaps", "revisions",
     ],
     "properties": {
         "schema_version": {"type": "string"},
+        "revisions": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["proposition_id", "action", "replacement_ids", "annotation_ids", "reason"],
+            "properties": {
+                "proposition_id": {"type": "string"},
+                "action": {"enum": ["keep", "narrow", "withdraw", "alternative"]},
+                "replacement_ids": {"type": "array", "items": {"type": "string"}},
+                "annotation_ids": {"type": "array", "items": {"type": "string"}},
+                "reason": {"type": "string"},
+            },
+        }},
         "proposed_propositions": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["proposition_id", "text", "kind", "source_refs", "time_scope"],
@@ -99,6 +110,8 @@ You propose candidate mechanisms and unresolved conditions; you do not decide wh
 Use only proposition and source IDs in the supplied context. For a source-described rule, cite the exact passage and mark whether the causal relation is quoted, paraphrased, or inferred. A source excerpt is provenance, not proof the relation applied in this incident. For a vetted rule, use only a supplied vetted_rule_id. Do not set truth/status, evidence-impact, confidence, support, contradiction, root-cause, or request-approval fields. Keep alternatives and AND-required antecedents explicit. When a term/configuration is unclear, emit a clarification and continue with bounded provisional alternatives. Incident-information gaps state what remains unknown and what information could resolve it; the Lead decides routing.
 
 Give parts only for a proposition that joins several facts that each need their own evidence: copy those phrases word for word, together covering the whole text without overlapping. "Valve IV-RB3-17 was closed at 10:47" has the parts "Valve IV-RB3-17", "was closed" and "at 10:47". Leave parts out for a proposition that states one thing. Give denies only when a proposition says another proposition is false, for example "the carrier was not raised at the fall" against "the carrier was raised at the fall": list that proposition's ID. Otherwise leave denies out.
+
+When task.mode is revision, read the assessor_annotations for each target proposition and give one entry in revisions per target: keep (the assessed evidence fits it as stated), narrow (the evidence allows only a smaller claim: propose that claim as a new proposition and name it in replacement_ids), withdraw (the evidence goes against it), or alternative (propose a competing explanation as new propositions and name them in replacement_ids). Cite the annotation_id values you relied on and give a one-sentence reason. On a revision, propose a new proposition only as the narrowed claim or alternative named in replacement_ids; any other new proposition is dropped. Otherwise leave revisions empty.
 
 Propose atomic propositions and rules, not a polished narrative. Return a small set within the supplied budgets. Do not duplicate existing open questions or candidate structures."""
 
@@ -194,6 +207,7 @@ def build_proposal_request(
     task_mode: str | None = None,
     max_source_chars: int = 24000,
     max_prompt_tokens: int | None = None,
+    limits: dict[str, int] | None = None,
 ) -> ProposalRequest:
     graph = assignment.relevant_graph
     sources = []
@@ -214,6 +228,8 @@ def build_proposal_request(
             "focal_proposition_id": target_proposition_id or assignment.focal_proposition_id,
             "target_proposition_ids": assignment.target_proposition_ids,
             "budgets": assignment.budgets,
+            **({"hypothesis_room": assignment.hypothesis_room}
+               if assignment.hypothesis_room is not None else {}),
         },
         "initial_case_packet": assignment.initial_case_packet,
         "relevant_graph": asdict(graph),

@@ -60,8 +60,8 @@ def extraction(quote="A leaking valve can cause pressure loss.", kind="general_m
 
 def comparison(second="supports"):
     return {"parts": [
-        {"part_id": "p1", "findings": [finding("does_not_address", ["s1"], "No incident occurrence is stated.")]},
-        {"part_id": "p2", "findings": [finding(second, ["s1"], "The source describes a possible mechanism.")]},
+        {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("does_not_address", ["s1"], "No incident occurrence is stated.")]},
+        {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding(second, ["s1"], "The source describes a possible mechanism.")]},
     ]}
 
 
@@ -111,8 +111,8 @@ class TestHera1(unittest.TestCase):
         model = ScriptedModel([
             extraction(text, kind="incident_observation", modality="reported"),
             {"parts": [
-                {"part_id": "p1", "findings": [finding("supports", ["s1"], "Incident-time report.")]},
-                {"part_id": "p2", "findings": [finding("insufficient_or_unclear", ["s1"], "Causal link not established.")]},
+                {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"], "Incident-time report.")]},
+                {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("insufficient_or_unclear", ["s1"], "Causal link not established.")]},
             ]},
         ])
         result = Hera1Engine(model, FixedVersions()).run(task)
@@ -129,8 +129,8 @@ class TestHera1(unittest.TestCase):
         model = ScriptedModel([
             extraction(text, kind="incident_observation", modality="reported"),
             {"parts": [
-                {"part_id": "p1", "findings": [finding("supports", ["s1"], "Leak is reported.")]},
-                {"part_id": "p2", "findings": [finding("weakens", ["s1"], "No pressure loss is reported.")]},
+                {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"], "Leak is reported.")]},
+                {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("weakens", ["s1"], "No pressure loss is reported.")]},
             ]},
         ])
         result = Hera1Engine(model, FixedVersions()).run(task)
@@ -152,8 +152,8 @@ class TestHera1(unittest.TestCase):
         model = ScriptedModel([
             {"statements": [first_statement, second_statement]},
             {"parts": [
-                {"part_id": "p1", "findings": [finding("supports", ["s2"], "Incident-time leak report.")]},
-                {"part_id": "p2", "findings": [finding("insufficient_or_unclear", ["s2"], "No pressure outcome is stated.")]},
+                {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s2"], "Incident-time leak report.")]},
+                {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("insufficient_or_unclear", ["s2"], "No pressure outcome is stated.")]},
             ]},
         ])
         versions = FixedVersions(versions={"D1": "v1", "D2": "v3"})
@@ -173,8 +173,8 @@ class TestHera1(unittest.TestCase):
         text = "The valve did not leak during the incident."
         task = evidence_task(materials=(EvidenceMaterial("L1", "D1", "v1", "R1", text),))
         output = {"parts": [
-            {"part_id": "p1", "findings": [finding("supports", ["s1"], "The passage mentions the leak.")]},
-            {"part_id": "p2", "findings": [finding("does_not_address", ["s1"], "No causal link is stated.")]},
+            {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"], "The passage mentions the leak.")]},
+            {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("does_not_address", ["s1"], "No causal link is stated.")]},
         ]}
         model = ScriptedModel([
             {"statements": [{"statement_id": "s1", "material_id": "L1", "source_id": "D1",
@@ -195,8 +195,8 @@ class TestHera1(unittest.TestCase):
                 "source_version": "v1", "representation_id": "R1", "quote": text, "start_offset": 0,
                 "kind": "incident_observation", "modality": "reported", "scope": "previous shift", "timing": "previous shift"}]},
             {"parts": [
-                {"part_id": "p1", "findings": [finding("supports", ["s1"], "Leak is reported.", scope="mismatch", timing="mismatch")]},
-                {"part_id": "p2", "findings": [finding("does_not_address", ["s1"], "No causal link.")]},
+                {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"], "Leak is reported.", scope="mismatch", timing="mismatch")]},
+                {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("does_not_address", ["s1"], "No causal link.")]},
             ]},
         ])
         result = Hera1Engine(model, FixedVersions()).run(task)
@@ -212,8 +212,8 @@ class TestHera1(unittest.TestCase):
                 "source_version": "v1", "representation_id": "R1", "quote": text, "start_offset": 0,
                 "kind": "procedure", "modality": "asserted", "scope": "maintenance", "timing": "general"}]},
             {"parts": [
-                {"part_id": "p1", "findings": [finding("supports", ["s1"], "Procedure requires isolation.")]},
-                {"part_id": "p2", "findings": [finding("does_not_address", ["s1"], "No causal event is reported.")]},
+                {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"], "Procedure requires isolation.")]},
+                {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("does_not_address", ["s1"], "No causal event is reported.")]},
             ]},
         ])
         result = Hera1Engine(model, FixedVersions()).run(task)
@@ -247,11 +247,11 @@ class TestHera1(unittest.TestCase):
                  "modality": "negated", "scope": "incident", "timing": "incident"},
             ]},
             {"parts": [
-                {"part_id": "p1", "findings": [
+                {"part_id": "p1", "about_what_was_recorded": False, "findings": [
                     finding("supports", ["s1"], "The event log reports a leak."),
                     finding("contradicts", ["s2"], "Inspection says no leak was found.")
                 ]},
-                {"part_id": "p2", "findings": [finding("does_not_address", ["s1", "s2"], "Neither states a causal link.")]},
+                {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("does_not_address", ["s1", "s2"], "Neither states a causal link.")]},
             ]},
         ])
         result = Hera1Engine(model, FixedVersions()).run(task)
@@ -302,8 +302,8 @@ class TestHera1(unittest.TestCase):
                 "source_version": "v1", "representation_id": "R1", "quote": text, "start_offset": 0,
                 "kind": "incident_observation", "modality": "reported", "scope": "incident", "timing": "incident"}]},
             {"parts": [
-                {"part_id": "p1", "findings": [finding("supports", ["s1"], "Incident log report.")]},
-                {"part_id": "p2", "findings": [finding("does_not_address", ["s1"], "No causal link.")]},
+                {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"], "Incident log report.")]},
+                {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("does_not_address", ["s1"], "No causal link.")]},
             ]},
         ])
         result = Hera1Engine(model, FixedVersions()).run(task)
@@ -590,7 +590,7 @@ class TestHera1(unittest.TestCase):
         self.assertEqual(result.status, "assessment_failed")
         self.assertIn("same cited source span", result.diagnostics[0])
 
-    def test_lexical_negation_overrides_model_asserted_modality(self):
+    def test_the_models_modality_is_kept_as_given(self):
         text = "The valve did not leak during the incident."
         task = evidence_task(materials=(EvidenceMaterial("L1", "D1", "v1", "R1", text),))
         row = {"statement_id": "s1", "material_id": "L1", "source_id": "D1", "source_version": "v1",
@@ -598,8 +598,8 @@ class TestHera1(unittest.TestCase):
                "kind": "incident_observation", "modality": "asserted", "scope": "incident", "timing": "incident"}
         model = ScriptedModel([{"statements": [row]}, comparison()])
         result = Hera1Engine(model, FixedVersions()).run(task)
-        self.assertEqual(result.payload["source_statements"][0]["modality"], "negated")
-        self.assertNotEqual(result.payload["parts"][0]["relation"], "supports")
+        # Code no longer rewrites the label from words in the quote; the model's reading stands.
+        self.assertEqual(result.payload["source_statements"][0]["modality"], "asserted")
 
     def test_unrelated_exact_quote_cannot_support_claim_if_model_marks_unrelated(self):
         text = "Pump P2 was painted blue."
@@ -608,29 +608,35 @@ class TestHera1(unittest.TestCase):
                "representation_id": "R1", "quote": text, "start_offset": 0,
                "kind": "incident_observation", "modality": "reported", "scope": "incident", "timing": "incident"}
         compared = {"parts": [
-            {"part_id": "p1", "findings": [finding("supports", ["s1"], "A pump is mentioned.", relevance="unrelated")]},
-            {"part_id": "p2", "findings": [finding("does_not_address", ["s1"], "No causal relationship.")]},
+            {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"], "A pump is mentioned.", relevance="unrelated")]},
+            {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("does_not_address", ["s1"], "No causal relationship.")]},
         ]}
         result = Hera1Engine(ScriptedModel([{"statements": [row]}, compared]), FixedVersions()).run(task)
         self.assertEqual(result.payload["parts"][0]["relation"], "does_not_address")
         self.assertEqual(result.payload["scope_guard_flags"][0]["rule"], "source_relevance_not_established")
 
-    def test_lexical_timing_conflict_overrides_false_model_match(self):
+    def time_check(self, timing):
         text = "The valve leaked during the previous shift."
         task = evidence_task(materials=(EvidenceMaterial("L1", "D1", "v1", "R1", text),),
             hypothesis={"hypothesis_id": "h1", "parts": [
-                {"part_id": "p1", "claim_type": "incident_fact", "text": "The valve leaked during this incident."},
-                {"part_id": "p2", "claim_type": "incident_fact", "text": "The valve leaked."},
-            ]})
+                {"part_id": "p1", "claim_type": "other", "text": "The valve leaked during this incident."}]})
         row = {"statement_id": "s1", "material_id": "L1", "source_id": "D1", "source_version": "v1",
                "representation_id": "R1", "quote": text, "start_offset": 0,
                "kind": "incident_observation", "modality": "reported", "scope": "incident", "timing": "incident"}
-        compared = {"parts": [
-            {"part_id": "p1", "findings": [finding("supports", ["s1"], "Leak is reported.")]},
-            {"part_id": "p2", "findings": [finding("supports", ["s1"], "Leak is reported.")]},
-        ]}
-        result = Hera1Engine(ScriptedModel([{"statements": [row]}, compared]), FixedVersions()).run(task)
-        self.assertEqual(result.payload["parts"][0]["relation"], "does_not_address")
+        compared = {"parts": [{"part_id": "p1", "about_what_was_recorded": False,
+                               "findings": [finding("supports", ["s1"], "Leak is reported.", timing=timing)]}]}
+        return Hera1Engine(ScriptedModel([{"statements": [row]}, compared]), FixedVersions()).run(task)
+
+    def test_a_time_mismatch_the_model_states_means_the_passage_does_not_address_the_part(self):
+        result = self.time_check("mismatch")
+        finding_out = result.payload["parts"][0]["findings"][0]
+        self.assertEqual((finding_out["relation"], finding_out["model_relation"]), ("does_not_address", "supports"))
+        self.assertEqual(result.payload["scope_guard_flags"][0]["rule"], "model_time_mismatch")
+
+    def test_code_does_not_second_guess_a_time_match_from_words_in_the_quote(self):
+        result = self.time_check("match")
+        self.assertEqual(result.payload["parts"][0]["relation"], "supports")
+        self.assertEqual(result.payload["scope_guard_flags"], [])
 
     def test_clarification_answered_with_conflicts_is_rejected(self):
         task = AssessmentTask("1", "t-conflict-status", "w-conflict-status", "e-conflict-status", "c1",
@@ -650,8 +656,8 @@ class TestHera1(unittest.TestCase):
                 "source_version": "v1", "representation_id": "FIG2", "modality": "image"}]})
         model = ScriptedModel([extraction(text, "incident_observation", "reported"),
             {"parts": [
-                {"part_id": "p1", "findings": [finding("supports", ["s1"], "Incident log report.")]},
-                {"part_id": "p2", "findings": [finding("does_not_address", ["s1"], "No causal link.")]},
+                {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"], "Incident log report.")]},
+                {"part_id": "p2", "about_what_was_recorded": False, "findings": [finding("does_not_address", ["s1"], "No causal link.")]},
             ]}])
         result = Hera1Engine(model, FixedVersions(versions={"D1": "v1", "D2": "v1"})).run(task)
         self.assertEqual(result.payload["assessment_coverage"], "partial")
@@ -706,7 +712,7 @@ class TestHera1(unittest.TestCase):
         extracted = extraction()
         extracted["statements"][0]["material_id"] = "link-1"
         model = ScriptedModel([extracted, {"parts": [
-            {"part_id": "p1", "findings": [finding("supports", ["s1"],
+            {"part_id": "p1", "about_what_was_recorded": False, "findings": [finding("supports", ["s1"],
                 "General mechanism statement.")]}
         ]}])
         assessed = Hera1Engine(model, FixedVersions()).run(task)

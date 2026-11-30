@@ -16,6 +16,8 @@ from cferp.integration import (ew_assignment_from_cferp, ew_result_to_cferp,
     sahs_result_to_cferp)
 
 
+from cferp.gos_loop import BELIEF_MODES
+
 class V3BridgeError(RuntimeError):
     pass
 
@@ -74,6 +76,21 @@ class V3PackageBridge:
         self.completed: list[tuple[str, str]] = []
         # Specialist prompts trimmed to leave room for the answer: what was left out, per job.
         self.prompt_omissions: list[dict[str, Any]] = []
+        # Assessor findings whose relation a code rule changed: the model's
+        # relation, the one kept, and the rule, per job.
+        self.assessor_overrides: list[dict[str, Any]] = []
+        # What each Specialist revisit decided about its target claims (keep, narrow,
+        # withdraw, alternative). The Lead does not act on these yet.
+        self.specialist_revisions: list[dict[str, Any]] = []
+        # Specialist replies refused and asked again: the reasons, and whether the
+        # model's corrected reply was accepted.
+        self.specialist_reasks: list[dict[str, Any]] = []
+        # New claims a revisit proposed without naming them in a narrow or
+        # alternative decision; they were dropped.
+        self.specialist_dropped_claims: list[dict[str, Any]] = []
+        # Runs the Graph-of-States belief tasks (start, update, conclude) when the
+        # Lead uses that loop; set by from_models.
+        self.belief_specialist: Any | None = None
 
     @classmethod
     def from_models(cls, workflow: Any, *, specialist_model: Any,
@@ -100,8 +117,11 @@ class V3PackageBridge:
             retriever or default_retriever(), config=worker_config or WorkerConfig())
         assessor = Hera1Engine(AskModelAdapter(assessor_model), WorkflowVersionReader(workflow),
             config=assessor_config or AssessorConfig())
-        return cls(workflow, specialist_engine=specialist,
-                   evidence_worker_engine=worker, assessor_engine=assessor)
+        from sahs.belief_calls import BeliefSpecialist
+        bridge = cls(workflow, specialist_engine=specialist,
+                     evidence_worker_engine=worker, assessor_engine=assessor)
+        bridge.belief_specialist = BeliefSpecialist(specialist_model)
+        return bridge
 
     @classmethod
     def from_archive_config(cls, workflow: Any, config: dict[str, Any], *,
@@ -131,15 +151,35 @@ class V3PackageBridge:
         state = self.workflow.lead.work[assignment_id].state
         if state == JobState.QUEUED:
             self.workflow.start_assignment(assignment_id)
+            assignment = self.workflow.assignments[assignment_id]  # brought up to date as it started
         elif state != JobState.RUNNING:
             raise V3BridgeError(f"assignment {assignment_id} is not runnable: {state}")
 
-        if assignment.role == Role.SPECIALIST:
+        if assignment.role == Role.SPECIALIST and assignment.context.get("mode") in BELIEF_MODES:
+            output, created = self._run_belief(assignment), ()
+        elif assignment.role == Role.SPECIALIST:
             typed = sahs_assignment_from_cferp(assignment, self.workflow)
             output = self.specialist_engine.run(typed)
             omitted = (getattr(output, "resource_usage", None) or {}).get("prompt_omissions")
             if omitted:
                 self.prompt_omissions.append({"assignment_id": assignment_id, "omitted": list(omitted)})
+            usage = getattr(output, "resource_usage", None) or {}
+            if usage.get("refused_replies"):
+                self.specialist_reasks.append({
+                    "assignment_id": assignment_id, "status": output.status,
+                    "reasons": list(usage["refused_replies"]),
+                    "recovered": bool(usage.get("reply_accepted"))})
+            for fragment in getattr(output, "rejected_fragments", ()) or ():
+                if fragment.fragment_type == "revisit_proposition":
+                    self.specialist_dropped_claims.append({
+                        "assignment_id": assignment_id, "proposition_id": fragment.fragment_id,
+                        "reason": fragment.reason})
+            for revision in getattr(output, "claim_revisions", ()) or ():
+                self.specialist_revisions.append({
+                    "assignment_id": assignment_id, "status": output.status,
+                    "proposition_id": revision.proposition_id, "action": revision.action,
+                    "replacement_ids": list(revision.replacement_ids),
+                    "annotation_ids": list(revision.annotation_ids), "reason": revision.reason})
             if output.status not in {"completed", "open_frontier", "partial_budget",
                                      "no_candidate_under_supplied_rules", "no_op"}:
                 created = self._reject(assignment, output.status,
@@ -178,6 +218,7 @@ class V3PackageBridge:
                 created = self._reject(assignment, output.status,
                     f"HERA returned {output.status} for {assignment_id}: {tuple(output.diagnostics)}")
             else:
+                self._record_overrides(assignment_id, output)
                 packet = hera_result_to_cferp(output, task, assignment)
                 created = self.workflow.submit_assessor_result(packet)
         else:
@@ -185,6 +226,33 @@ class V3PackageBridge:
 
         self.completed.append((assignment_id, assignment.role.value))
         return output, tuple(created)
+
+    def _run_belief(self, assignment: Any) -> Any:
+        """A Graph-of-States belief task: the Specialist answers, the Lead's loop books it."""
+        mode = assignment.context["mode"]
+        gos = self.workflow.gos
+        try:
+            output = getattr(self.belief_specialist, mode.removeprefix("belief_"))(gos.payload(assignment))
+        except Exception as exc:  # a model failure or a reply refused twice
+            self._reject(assignment, "belief_failed",
+                         f"{mode} failed for {assignment.assignment_id}: {type(exc).__name__}: {exc}")
+            return None
+        gos.submit(assignment.assignment_id, output)
+        return output
+
+    def _record_overrides(self, assignment_id: str, output: Any) -> None:
+        payload = getattr(output, "payload", None) or {}
+        parts = {p.get("part_id"): p for p in payload.get("parts", ())}
+        for flag in payload.get("scope_guard_flags", ()):
+            findings = parts.get(flag.get("part_id"), {}).get("findings", ())
+            index = flag.get("finding_index")
+            finding = findings[index] if isinstance(index, int) and index < len(findings) else {}
+            self.assessor_overrides.append({
+                "assignment_id": assignment_id, "part_id": flag.get("part_id"),
+                "finding_index": index, "rule": flag.get("rule"),
+                "model_relation": finding.get("model_relation"), "relation": finding.get("relation"),
+                "statement_ids": list(finding.get("statement_ids", ())),
+            })
 
     def _reject(self, assignment: Any, status: str, message: str) -> tuple:
         """Record a role result its own engine rejected, then let the run continue.

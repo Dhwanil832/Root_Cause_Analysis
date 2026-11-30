@@ -832,6 +832,16 @@ class CFERPLead:
         return (role_running >= self.concurrency.get(item.role, 0)
                 or total_running >= self.global_concurrency)
 
+    def refresh_work_manifest(self, work_id: str, manifest) -> WorkItem:
+        """Bring queued work up to the current case versions just before it starts."""
+        with self._lock:
+            item = self._work[work_id]
+            if item.state != JobState.QUEUED:
+                raise CFERPError("only queued work can be refreshed")
+            updated = replace(item, manifest=manifest)
+            self._work[work_id] = updated
+            return updated
+
     def start_work(self, work_id: str) -> WorkItem:
         with self._lock:
             item = self._work[work_id]

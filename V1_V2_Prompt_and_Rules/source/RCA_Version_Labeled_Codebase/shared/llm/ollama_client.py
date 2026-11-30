@@ -134,6 +134,8 @@ class OllamaChatModel:
         think: Optional reasoning setting sent as Ollama's ``think`` field:
             ``"low"``, ``"medium"`` or ``"high"`` for gpt-oss, ``True``/``False``
             for other thinking models. ``None`` leaves the model's default.
+        seed: Optional sampling seed sent as ``options.seed`` so repeated runs
+            with the same prompts draw the same tokens. ``None`` lets Ollama pick.
 
     A payload key ``previous_response_rejected`` (``reason``, ``previous_reply``,
     ``instruction``), which HERA adds when it re-asks after its own validation
@@ -156,7 +158,7 @@ class OllamaChatModel:
                  task_schemas: dict[str, dict] | None = None,
                  schema_retries: int = 2, max_raw_records: int = 200,
                  num_ctx: int | None = None, truncate_prompt: bool = False,
-                 think: str | bool | None = None):
+                 think: str | bool | None = None, seed: int | None = None):
         if not isinstance(model, str) or not model.strip():
             raise ModelFailure("Set an explicit Ollama model tag (for example, one shown by `ollama list`)")
         host = (base_url or os.getenv("OLLAMA_HOST") or "http://localhost:11434").rstrip("/")
@@ -177,6 +179,7 @@ class OllamaChatModel:
         self.task_schemas = dict(task_schemas or {})
         self.schema_retries = int(schema_retries)
         self.think = think
+        self.seed = None if seed is None else int(seed)
         self.max_raw_records = int(max_raw_records)
         self.num_ctx = num_ctx
         self.truncate_prompt = bool(truncate_prompt)
@@ -258,6 +261,8 @@ class OllamaChatModel:
                 body["options"]["temperature"] = self.temperature
             if self.num_ctx is not None:
                 body["options"]["num_ctx"] = int(self.num_ctx)
+            if self.seed is not None:
+                body["options"]["seed"] = self.seed
             if not body["options"]:
                 body.pop("options")
             if self.keep_alive is not None:

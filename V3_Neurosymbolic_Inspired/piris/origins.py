@@ -1,10 +1,13 @@
 """Origin records: where a document says it comes from.
 
 A recap that says "Prepared from workshop record VAL-17" is not a second source for what
-VAL-17 says. Intake records each such sentence, word for word, with the identifiers it
-names. Matching an identifier to the document that carries it is done over the whole case
-each time it is asked, so the answer does not depend on which document arrived first: a
-recap that arrives before its original stays unresolved until the original arrives.
+VAL-17 says. The model, reading each document at Intake, copies every sentence in which
+the document says it was prepared from another document, with the identifiers it names.
+Code keeps the books: a sentence is kept only when it occurs word for word in the
+document and each identifier occurs word for word in the sentence. Matching an
+identifier to the document that carries it is done over the whole case each time it is
+asked, so the answer does not depend on which document arrived first: a recap that
+arrives before its original stays unresolved until the original arrives.
 
 The map this produces is ``derived material -> original material``, the shape
 ``cferp.status`` takes as ``origins``. A material with no origin sentence is left out of
@@ -14,17 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping
-
-_ORIGIN = re.compile(
-    r"\b(?:prepared|compiled|transcribed|copied|summari[sz]ed|derived|reproduced|extracted|abstracted)"
-    r"\b[^.\n]{0,80}?\bfrom\b|\bbased\s+on\b|^\s*source\s*:",
-    re.IGNORECASE)
-_SENTENCE = re.compile(r"[^.!?\n]+(?:[.!?]+|$)", re.MULTILINE)
-_CODE = re.compile(r"(?<![\w-])[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-[A-Z0-9]*\d[A-Z0-9]*(?![\w-])")
-_NAMED = re.compile(
-    r"\b(?:record|report|document|sheet|log|docket|tag|form|file|note|summary)\s+"
-    r"(?:no\.?\s*)?([A-Z0-9]*\d[A-Z0-9-]*)(?![\w-])", re.IGNORECASE)
+from typing import Any, Iterable, Mapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,22 +40,33 @@ class OriginMap:
     unnamed: tuple[OriginStatement, ...] = ()
 
 
-def identifiers_in(text: str) -> tuple[str, ...]:
-    found = [m.group(0) for m in _CODE.finditer(text)] + [m.group(1) for m in _NAMED.finditer(text)]
-    return tuple(dict.fromkeys(i.upper() for i in found))
-
-
-def origin_statements(material_id: str, text: str) -> tuple[OriginStatement, ...]:
-    """Each sentence in which the document says where it comes from, with its offset."""
-    out = []
-    for m in _SENTENCE.finditer(text):
-        sentence = m.group(0)
-        if not _ORIGIN.search(sentence):
+def checked_statements(material_id: str, text: str, rows: Any) -> tuple[tuple[OriginStatement, ...], list[str]]:
+    """Keep the model's origin sentences that are copied word for word; say why others were dropped."""
+    kept: list[OriginStatement] = []
+    dropped: list[str] = []
+    if not isinstance(rows, (list, tuple)):
+        return (), (["origins must be a list"] if rows is not None else [])
+    for row in rows[:10]:
+        if isinstance(row, OriginStatement):
+            row = {"quote": row.quote, "identifiers": list(row.identifiers)}
+        quote = row.get("quote") if isinstance(row, Mapping) else None
+        identifiers = row.get("identifiers", []) if isinstance(row, Mapping) else None
+        if not isinstance(quote, str) or not quote.strip() or not isinstance(identifiers, list) \
+                or not all(isinstance(i, str) and i.strip() for i in identifiers):
+            dropped.append("origin entry needs a quote and a list of identifiers")
             continue
-        lead = len(sentence) - len(sentence.lstrip())
-        quote = sentence.strip()
-        out.append(OriginStatement(material_id, quote, m.start() + lead, identifiers_in(quote)))
-    return tuple(out)
+        quote = quote.strip()
+        start = text.find(quote)
+        if start < 0:
+            dropped.append("origin quote is not word for word in the document")
+            continue
+        missing = [i for i in identifiers if i.strip() not in quote]
+        if missing:
+            dropped.append("origin identifier not in its quote: " + ", ".join(missing))
+            continue
+        kept.append(OriginStatement(material_id, quote, start,
+                                    tuple(dict.fromkeys(i.strip().upper() for i in identifiers))))
+    return tuple(kept), dropped
 
 
 def _carries(text: str, identifier: str, skip: Iterable[OriginStatement]) -> bool:
@@ -72,9 +76,11 @@ def _carries(text: str, identifier: str, skip: Iterable[OriginStatement]) -> boo
     return any(not any(a <= m.start() < b for a, b in spans) for m in pattern.finditer(text))
 
 
-def resolve_origins(texts: Mapping[str, str]) -> OriginMap:
+def resolve_origins(texts: Mapping[str, str],
+                    statements: Mapping[str, Iterable[OriginStatement]] | None = None) -> OriginMap:
     """Match each origin identifier to the one other document that carries it."""
-    statements = {mid: origin_statements(mid, text) for mid, text in texts.items()}
+    given = statements or {}
+    statements = {mid: tuple(given.get(mid, ())) for mid in texts}
     origins: dict[str, str] = {}
     unresolved, ambiguous, unnamed = [], [], []
     for mid, own in statements.items():
@@ -105,5 +111,6 @@ def case_origins(materials: Iterable) -> OriginMap:
     """Origins over a case's current materials. A version replaced by a revision is left out."""
     materials = tuple(materials)
     replaced = {m.revision_of for m in materials if m.revision_of}
-    return resolve_origins({m.material_id: material_text(m) for m in materials
-                            if m.material_id not in replaced})
+    current = [m for m in materials if m.material_id not in replaced]
+    return resolve_origins({m.material_id: material_text(m) for m in current},
+                           {m.material_id: m.origin_statements for m in current})

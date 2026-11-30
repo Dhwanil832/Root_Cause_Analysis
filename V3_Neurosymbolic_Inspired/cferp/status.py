@@ -214,14 +214,18 @@ def denial_conflicts(claims: Iterable[Mapping[str, Any]],
 
 
 def material_origins(materials: Iterable[Any]) -> dict[str, str]:
-    """Origin map from the materials' own text, by Intake's rule (``piris.origins``)."""
-    from piris.origins import resolve_origins
-    texts = {}
+    """Origin map from the origin sentences Intake recorded on each material
+    (``metadata.origin_statements``), matched over the materials' text (``piris.origins``)."""
+    from piris.origins import checked_statements, resolve_origins
+    texts, statements = {}, {}
     for m in materials:
         row = _plain(m)
         if row.get("content"):
-            texts[str(row["material_id"])] = str(row["content"])
-    return resolve_origins(texts).origins
+            mid, text = str(row["material_id"]), str(row["content"])
+            texts[mid] = text
+            rows = (row.get("metadata") or {}).get("origin_statements") or row.get("origin_statements") or ()
+            statements[mid] = checked_statements(mid, text, list(rows))[0]
+    return resolve_origins(texts, statements).origins
 
 
 def board_status(board: Mapping[str, Any], origins: Mapping[str, str] | None = None) -> dict[str, Any]:

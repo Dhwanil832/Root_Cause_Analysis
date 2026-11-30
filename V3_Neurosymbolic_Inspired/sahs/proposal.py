@@ -7,6 +7,7 @@ from typing import Any, Protocol
 
 from .engine_contracts import (
     CausalRuleCandidate,
+    ClaimRevision,
     ClarificationItem,
     InformationGap,
     Proposition,
@@ -33,6 +34,7 @@ class ProposalBatch:
     clarification_items: tuple[ClarificationItem, ...]
     information_gaps: tuple[InformationGap, ...]
     rejected_fragments: tuple[RejectedFragment, ...] = ()
+    revisions: tuple[ClaimRevision, ...] = ()
 
 
 class ProposalGenerator(Protocol):

@@ -406,11 +406,13 @@ class TestSpecialistEngine(unittest.TestCase):
         self.assertEqual(proposer.calls_made, 0)
 
     def test_model_schema_failure_returns_invalid_proposal_without_solver(self):
-        proposer = ScriptedProposer([{"schema_version": "1", "root_cause": "claimed"}])
+        bad = {"schema_version": "1", "root_cause": "claimed"}
+        proposer = ScriptedProposer([bad, bad])  # refused, asked once more, refused again
         engine = SpecialistEngine(proposer, ClingoCandidateSolver(), InMemoryRunHistoryStore())
         result = engine.run(assignment())
         self.assertEqual(result.status, "invalid_proposal")
         self.assertEqual(result.candidates, ())
+        self.assertEqual(proposer.calls_made, 2)
 
 
 if __name__ == "__main__":

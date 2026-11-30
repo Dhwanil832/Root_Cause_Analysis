@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import re
 from typing import Any
 
 from .engine_contracts import (
     CausalGraph,
     CausalRuleCandidate,
+    ClaimRevision,
     ClarificationItem,
     InformationGap,
     Proposition,
@@ -29,11 +29,13 @@ TOP_FIELDS = {
     "schema_version", "proposed_propositions", "proposed_rules",
     "clarification_items", "information_gaps",
 }
+# Optional: what a revisit decided about each target claim.
+OPTIONAL_TOP_FIELDS = {"revisions"}
+REVISION_FIELDS = {"proposition_id", "action", "replacement_ids", "annotation_ids", "reason"}
+REVISION_ACTIONS = {"keep", "narrow", "withdraw", "alternative"}
 PROP_REQUIRED = {"proposition_id", "text", "kind", "source_refs", "time_scope"}
 PROP_FIELDS = PROP_REQUIRED | {"parts", "denies"}
 MAX_PARTS = 6
-_STOPWORDS = frozenset("""a an the of to in on at by for from with and or as is was were be been being it its
-this that these those there their into onto than then so such which who whom whose when while during""".split())
 RULE_FIELDS = {
     "rule_id", "antecedent_ids", "consequent_id", "relation", "modality",
     "conditions", "time_constraint", "basis", "source_refs", "source_relation",
@@ -145,18 +147,11 @@ def _norm(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
-def _content_words(text: str) -> set[str]:
-    words = (w.strip(".:-") for w in re.findall(r"[\w:.\-]+", _norm(text)))
-    return {w for w in words if w and w not in _STOPWORDS}
-
-
 def claim_parts(text: str, parts: Any) -> tuple[str, ...]:
-    """Check a proposition's parts: each is a phrase of its text, and together they cover it.
+    """Check a proposition's parts: each is a phrase of its text, and no two overlap.
 
     Returns the parts, or () when only one part is given (that is the whole claim).
-    Raises when the parts are not phrases of the text, overlap, or leave a content
-    word of the text in no part, since a support for the parts would then not
-    cover the whole claim.
+    Whether the parts cover everything the claim says is the model's judgment.
     """
     if not isinstance(parts, list) or len(parts) > MAX_PARTS:
         raise ProposalValidationError(f"parts must be an array of at most {MAX_PARTS} phrases")
@@ -173,10 +168,6 @@ def claim_parts(text: str, parts: Any) -> tuple[str, ...]:
     spans.sort()
     if any(a_end > b_start for (_, a_end), (b_start, _) in zip(spans, spans[1:])):
         raise ProposalValidationError("parts overlap")
-    covered = set().union(*(_content_words(p) for p in phrases))
-    left_out = _content_words(text) - covered
-    if left_out:
-        raise ProposalValidationError("parts leave out: " + ", ".join(sorted(left_out)))
     return tuple(phrases)
 
 
@@ -293,9 +284,17 @@ def _dedupe_questions(items: list[Any]) -> tuple[Any, ...]:
     return tuple(seen[key] for key in sorted(seen))
 
 
-def validate_proposal_batch(raw: Any, assignment: SpecialistAssignment) -> ProposalBatch:
-    """Validate strict top-level shape; reject bad fragments independently."""
-    top = _fields(raw, TOP_FIELDS, TOP_FIELDS, "proposal batch")
+def validate_proposal_batch(raw: Any, assignment: SpecialistAssignment,
+                            revisit: bool | None = None) -> ProposalBatch:
+    """Validate strict top-level shape; reject bad fragments independently.
+
+    On a revisit (by default, a revision-mode assignment) a new proposition is kept
+    only when a narrow or alternative revision names it in replacement_ids; any
+    other is rejected as a ``revisit_proposition`` fragment, with the rules,
+    denials and questions that depend on it."""
+    if revisit is None:
+        revisit = assignment.mode == "revision"
+    top = _fields(raw, TOP_FIELDS, TOP_FIELDS | OPTIONAL_TOP_FIELDS, "proposal batch")
     if top["schema_version"] != "1":
         raise ProposalValidationError("unsupported proposal schema_version")
     limits = {
@@ -306,7 +305,8 @@ def validate_proposal_batch(raw: Any, assignment: SpecialistAssignment) -> Propo
     }
     for key, limit in limits.items():
         if not isinstance(top[key], list) or len(top[key]) > limit:
-            raise ProposalValidationError(f"{key} must be an array of at most {limit}")
+            size = f"; this reply has {len(top[key])}" if isinstance(top[key], list) else ""
+            raise ProposalValidationError(f"{key} must be an array of at most {limit}{size}")
 
     rejected: list[RejectedFragment] = []
     new_props: list[Proposition] = []
@@ -332,6 +332,17 @@ def validate_proposal_batch(raw: Any, assignment: SpecialistAssignment) -> Propo
             new_props.append(prop)
         except (ProposalValidationError, TypeError, KeyError) as exc:
             rejected.append(RejectedFragment("proposition", fragment_id, str(exc)))
+    revisions = _revisions(top.get("revisions", []), assignment,
+                           {p.proposition_id for p in new_props}, rejected)
+    if revisit:
+        named = {pid for r in revisions for pid in r.replacement_ids}
+        for prop in [p for p in new_props if p.proposition_id not in named]:
+            rejected.append(RejectedFragment(
+                "revisit_proposition", prop.proposition_id,
+                "on a revisit, a new proposition must be named in replacement_ids of a narrow "
+                "or alternative revision"))
+            new_props.remove(prop)
+            prop_ids.discard(prop.proposition_id)
     for index, prop in enumerate(new_props):
         try:
             denies = _string_list(raw_denies[prop.proposition_id], "denies", 8)
@@ -372,7 +383,56 @@ def validate_proposal_batch(raw: Any, assignment: SpecialistAssignment) -> Propo
     return ProposalBatch(
         "1", tuple(new_props), tuple(new_rules),
         _dedupe_questions(clarifications), _dedupe_questions(gaps), tuple(rejected),
+        revisions,
     )
+
+
+def revision_targets(assignment: SpecialistAssignment) -> set[str]:
+    """The claims a revisit is about."""
+    if assignment.mode != "revision":
+        return set()
+    return set(assignment.target_proposition_ids) | ({assignment.focal_proposition_id} - {None})
+
+
+def _revisions(raw: Any, assignment: SpecialistAssignment, new_ids: set[str],
+               rejected: list[RejectedFragment]) -> tuple[ClaimRevision, ...]:
+    """Check each revision's IDs; a bad entry is rejected on its own."""
+    if not isinstance(raw, list) or len(raw) > 20:
+        rejected.append(RejectedFragment("revisions", None, "revisions must be an array of at most 20"))
+        return ()
+    targets = revision_targets(assignment)
+    annotation_ids = {str(a.get("annotation_id")) for a in assignment.assessor_annotations
+                      if isinstance(a, dict) and a.get("annotation_id")}
+    kept: list[ClaimRevision] = []
+    seen: set[str] = set()
+    for row in raw:
+        fragment_id = row.get("proposition_id") if isinstance(row, dict) else None
+        try:
+            item = _fields(row, REVISION_FIELDS, REVISION_FIELDS, "revision")
+            pid = _text(item["proposition_id"], "revision proposition_id", 160)
+            if pid not in targets:
+                raise ProposalValidationError("a revision must name a claim this revisit is about")
+            if pid in seen:
+                raise ProposalValidationError("one claim was given more than one revision")
+            action = item["action"]
+            if action not in REVISION_ACTIONS:
+                raise ProposalValidationError(f"revision action must be one of {sorted(REVISION_ACTIONS)}")
+            replacements = _string_list(item["replacement_ids"], "replacement_ids", 8)
+            if action in {"narrow", "alternative"}:
+                if not replacements or set(replacements) - new_ids:
+                    raise ProposalValidationError(
+                        f"{action} must name propositions proposed in this reply in replacement_ids")
+            elif replacements:
+                raise ProposalValidationError(f"{action} takes no replacement_ids")
+            cited = _string_list(item["annotation_ids"], "annotation_ids", 12)
+            if not cited or set(cited) - annotation_ids:
+                raise ProposalValidationError("a revision must cite supplied assessor annotation IDs")
+            reason = _text(item["reason"], "revision reason", 1000)
+            seen.add(pid)
+            kept.append(ClaimRevision(pid, action, replacements, cited, reason))
+        except (ProposalValidationError, TypeError, KeyError) as exc:
+            rejected.append(RejectedFragment("revision", fragment_id, str(exc)))
+    return tuple(kept)
 
 
 def merge_graph(graph: CausalGraph, proposal: ProposalBatch) -> CausalGraph:

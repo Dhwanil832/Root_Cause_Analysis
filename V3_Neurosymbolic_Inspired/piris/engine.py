@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from hashlib import sha256
-from uuid import uuid4
 
 from .contracts import (
     ExtractionResult, IncomingItem, IntakeAssignment, IntakeResult, IntakeState,
@@ -11,7 +10,7 @@ from .contracts import (
     MaterialArrivalEvent, MaterialProcessingUpdate, MaterialRecord,
     RequestReference, SubmissionItemRecord,
 )
-from .origins import OriginMap, case_origins
+from .origins import OriginMap, case_origins, checked_statements
 from .ports import ContentParser, IntakeInterpreter, MaterialIndexer, UnsafeContentError
 from .store import InMemoryIntakeStore
 
@@ -160,7 +159,10 @@ class IntakeEngine:
                     extraction = self._extract(item) if safe else ExtractionResult(
                         status="failed", parser_name="not_run",
                         warnings=(safety_warning or "content_quarantined",))
-                    material_id = f"mat_{uuid4().hex}"
+                    # Derived from the store's duplicate key, so the same document gets the
+                    # same ID in every run and arrival order (IDs appear in role prompts).
+                    material_id = "mat_" + sha256(
+                        f"{a.case_id}\0{digest}\0{item.media_type}".encode("utf-8")).hexdigest()[:32]
                     revision_of, _revision_status = self._revision_link(
                         a.case_id, item.declared_revision_of, material_id
                     )
@@ -217,7 +219,22 @@ class IntakeEngine:
         eligible_item_materials = {item_id: material for item_id, material in item_materials.items()
                                    if item_id not in quarantined_ids}
         suggestions = self._interpret(a, pending, eligible_item_materials, diagnostics)
-        suggestion_map = {s.item_id: s for s in suggestions}
+        # Origin sentences are kept for every item the model read; kind and request
+        # links only for items whose submitter left them undeclared.
+        for suggestion in suggestions:
+            material = eligible_item_materials.get(suggestion.item_id)
+            if material is None or material.origin_statements:
+                continue
+            kept, dropped = checked_statements(material.material_id, material.extraction.text,
+                                               list(suggestion.origins))
+            diagnostics.extend(f"{suggestion.item_id}:{reason}" for reason in dropped)
+            if kept:
+                material = replace(material, origin_statements=kept)
+                self.store.update_material(material)
+                processed_materials[material.material_id] = material
+                eligible_item_materials[suggestion.item_id] = material
+        undeclared = {i.item_id for i in a.items if self._undeclared(i)}
+        suggestion_map = {s.item_id: s for s in suggestions if s.item_id in undeclared}
         item_records = [replace(
             record,
             suggested_kind=suggestion_map[record.item_id].suggested_kind,
@@ -245,12 +262,7 @@ class IntakeEngine:
             received_at=a.received_at, sender_id=a.sender_id, state=state,
             item_records=tuple(item_records), warnings=tuple(diagnostics),
         )
-        interpreter_eligible = any(
-            item.item_id in eligible_item_materials
-            and (not item.declared_kind or
-                 (item.media_type.startswith("text/") and not item.declared_request_id))
-            for item in a.items
-        )
+        interpreter_eligible = any(item.item_id in eligible_item_materials for item in a.items)
         result = IntakeResult(
             schema_version="1", submission_id=a.submission_id, event=event,
             materials=tuple(processed_materials.values()), diagnostics=tuple(diagnostics),
@@ -269,8 +281,7 @@ class IntakeEngine:
                    diagnostics: list[str]) -> tuple[ItemSuggestion, ...]:
         if not self.interpreter or not self._needs_interpretation(a):
             return ()
-        eligible = [i for i in a.items if i.item_id in item_materials
-                    and (not i.declared_kind or not i.declared_request_id)]
+        eligible = [i for i in a.items if i.item_id in item_materials]
         if len(eligible) > self.max_interpretation_items:
             diagnostics.append("metadata_interpretation_item_limit_reached")
             diagnostics.append(f"metadata_interpretation_items_omitted:{len(eligible) - self.max_interpretation_items}")
@@ -337,10 +348,14 @@ class IntakeEngine:
         return tuple(out)
 
     @staticmethod
+    def _undeclared(item) -> bool:
+        """Kind or request link left for the model to suggest."""
+        return not item.declared_kind or not item.declared_request_id
+
+    @staticmethod
     def _needs_interpretation(a: IntakeAssignment) -> bool:
-        return any(not item.declared_kind or
-                   (item.media_type.startswith("text/") and not item.declared_request_id)
-                   for item in a.items)
+        # Every readable document is read once for its origin sentences.
+        return bool(a.items)
 
     def _check_safety(self, item: IncomingItem) -> tuple[bool, str]:
         if not self.safety_scanner:

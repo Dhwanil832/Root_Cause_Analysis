@@ -14,7 +14,6 @@ import urllib.error
 from cferp import RoleResult
 from cferp.contracts import JobState, Role
 from cferp.integration import MAX_SPECIALIST_ANNOTATIONS, specialist_annotations
-from cferp.workflow import statement_meaning
 from tests.test_cferp_workflow import setup_workflow
 
 LEGACY_ROOT = (Path(__file__).resolve().parents[2] / "V1_V2_Prompt_and_Rules" / "source"
@@ -136,13 +135,17 @@ class SpecialistAnnotations(unittest.TestCase):
         self.assertNotIn("A0", [r["annotation_id"] for r in kept])  # oldest neutral dropped
 
 
-class Meaning(unittest.TestCase):
-    def test_restatements_match_and_opposites_do_not(self):
-        same = statement_meaning("Keeper plate was engaged on the link arm during carrier raise.")
-        self.assertEqual(same, statement_meaning("Keeper plate engaged on the link arm during the carrier raise"))
-        self.assertNotEqual(same, statement_meaning("Keeper plate was not engaged on the link arm during carrier raise."))
-        self.assertNotEqual(statement_meaning("Hydraulic pressure was nominal at the raise"),
-                            statement_meaning("Hydraulic pressure was low at the raise"))
+class Judge:
+    """Stand-in Lead model: says which new items restate existing ones, and records what it saw."""
+
+    def __init__(self, claims=None, questions=None):
+        self.claims, self.questions, self.seen = claims or {}, questions or {}, []
+
+    def find_duplicates(self, payload):
+        self.seen.append(payload)
+        return {"claims": [{"new_id": r["id"], "same_as": self.claims.get(r["id"])} for r in payload["new_claims"]],
+                "questions": [{"new_id": r["id"], "same_as": self.questions.get(r["id"])}
+                              for r in payload["new_questions"]]}
 
 
 def specialist_turn(wf, assignment, result_id, payload):
@@ -168,6 +171,7 @@ VALVE = "The isolation valve was closed during the raise."
 class FoldClaims(unittest.TestCase):
     def setUp(self):
         self.wf, specialist = setup_workflow()
+        self.wf.semantic_assistant = self.judge = Judge({"H1-again": "H1"})
         specialist_turn(self.wf, specialist, "SR-1", {"claims": [claim("H1", VALVE)]})
         self.next = self.wf.assignments[self.wf._assignment(
             role=Role.SPECIALIST, owner_id="lead-routed", purpose="revisit", target_ids=("H1",),
@@ -182,9 +186,27 @@ class FoldClaims(unittest.TestCase):
         self.assertEqual(self.wf.claim_aliases, {"H1-again": "H1"})
         self.assertTrue(any(e.kind == "duplicates_folded" for e in self.wf.lead.events))
 
-    def test_an_opposite_claim_is_kept(self):
+    def test_a_claim_the_model_calls_different_is_kept(self):
         specialist_turn(self.wf, self.next, "SR-2", {"claims": [claim("H1-not", "The isolation valve was not closed during the raise.")]})
         self.assertIn("H1-not", self.wf.claims)
+        self.assertIn("H1", [row["id"] for row in self.judge.seen[-1]["existing_claims"]])
+
+    def test_an_id_the_model_invents_is_ignored(self):
+        self.judge.claims = {"H2": "NOPE"}
+        specialist_turn(self.wf, self.next, "SR-2", {"claims": [claim("H2", "The carrier dropped")]})
+        self.assertIn("H2", self.wf.claims)
+        self.assertTrue(any("duplicate_check_unknown_id" in d for d in self.wf.semantic_diagnostics))
+
+    def test_a_claim_is_never_folded_into_the_reported_incident(self):
+        self.judge.claims = {"H5": "H0"}
+        specialist_turn(self.wf, self.next, "SR-2", {"claims": [claim("H5", "Carrier beam fell after a leak")]})
+        self.assertIn("H5", self.wf.claims)
+        self.assertNotIn("H0", [row["id"] for row in self.judge.seen[-1]["existing_claims"]])
+
+    def test_without_a_model_nothing_is_folded(self):
+        self.wf.semantic_assistant = None
+        specialist_turn(self.wf, self.next, "SR-2", {"claims": [claim("H1-again", "Isolation valve closed during raise")]})
+        self.assertIn("H1-again", self.wf.claims)
 
     def test_a_later_result_may_cite_the_folded_id(self):
         specialist_turn(self.wf, self.next, "SR-2", {"claims": [claim("H1-again", "Isolation valve closed during raise")]})
@@ -207,6 +229,7 @@ class FoldNeeds(unittest.TestCase):
         specialist_turn(self.wf, specialist, "SR-1", {
             "claims": [claim("H1", VALVE), claim("H2", "The carrier dropped")],
             "needs": [need("N1", ["H1"], "Was the isolation valve closed during the raise?")]})
+        self.wf.semantic_assistant = Judge(questions={"N2": "N1"})
 
     def turn(self, *needs):
         nxt = self.wf.assignments[self.wf._assignment(

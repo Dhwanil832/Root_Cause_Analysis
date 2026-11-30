@@ -8,8 +8,16 @@ from dataclasses import dataclass
 @dataclass(frozen=True, slots=True)
 class SpecialistConfig:
     max_source_chars: int = 24000
-    max_propositions: int = 40
-    max_rules: int = 40
+    # New propositions and rules one proposal may add. The size of the whole case
+    # graph is the Lead's to manage, so it is not checked here.
+    max_new_propositions: int = 12
+    max_new_rules: int = 40
+    # A revisit adds claims only as the narrowed claim or alternative its decisions
+    # name, so it gets a smaller limit.
+    max_new_propositions_revisit: int = 4
+    # A refused reply is shown to the model with the reason and asked again, at most
+    # this many times. Model failures (timeouts, no reply) are not asked again.
+    max_output_retries: int = 1
     max_candidates: int = 12
     max_depth: int = 3
     max_answer_sets: int = 64
@@ -22,12 +30,15 @@ class SpecialistConfig:
 
     def __post_init__(self) -> None:
         integer_limits = (
-            self.max_propositions, self.max_rules, self.max_candidates,
+            self.max_new_propositions, self.max_new_rules, self.max_new_propositions_revisit,
+            self.max_candidates,
             self.max_depth, self.max_answer_sets, self.max_targeted_expansion_calls,
             self.max_returned_explanations,
         )
         if any(value < 1 for value in integer_limits):
             raise ValueError("Specialist integer limits must be positive")
+        if self.max_output_retries < 0:
+            raise ValueError("max_output_retries cannot be negative")
         if self.max_source_chars < 1 or self.solver_timeout_seconds <= 0:
             raise ValueError("source and solver limits must be positive")
         if self.max_prompt_tokens is not None and self.max_prompt_tokens < 1:

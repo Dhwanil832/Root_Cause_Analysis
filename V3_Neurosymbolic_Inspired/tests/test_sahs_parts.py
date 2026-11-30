@@ -41,16 +41,16 @@ class Parts(unittest.TestCase):
         with self.assertRaisesRegex(ProposalValidationError, "not a phrase"):
             claim_parts(VALVE, ["Valve IV-RB3-17", "was sealed", "at 10:47"])
 
-    def test_parts_that_leave_a_word_out_are_refused(self):
-        with self.assertRaisesRegex(ProposalValidationError, "leave out: 10:47"):
-            claim_parts(VALVE, ["Valve IV-RB3-17", "was closed"])
+    def test_whether_parts_cover_the_whole_claim_is_left_to_the_model(self):
+        # No word list decides coverage any more; phrase and overlap checks remain.
+        self.assertEqual(claim_parts(VALVE, ["Valve IV-RB3-17", "was closed"]), ("Valve IV-RB3-17", "was closed"))
 
     def test_overlapping_parts_are_refused(self):
         with self.assertRaisesRegex(ProposalValidationError, "overlap"):
             claim_parts(VALVE, ["Valve IV-RB3-17 was", "was closed at 10:47"])
 
     def test_bad_parts_keep_the_claim_as_one_part_and_are_reported(self):
-        kept, rejected = validate(prop("V", VALVE, parts=["Valve IV-RB3-17", "was closed"]))
+        kept, rejected = validate(prop("V", VALVE, parts=["Valve IV-RB3-17", "was sealed"]))
         self.assertEqual(kept["V"].parts, ())
         self.assertEqual(rejected[0].fragment_type, "proposition_parts")
 

@@ -13,8 +13,21 @@ from cferp.workflow import (
 )
 
 
+class ProfilePicker:
+    """Stand-in Lead model that picks the mechanical direction for the falling-beam case."""
+
+    def __init__(self, picks=("mechanical",)):
+        self.picks, self.seen = list(picks), []
+
+    def pick_profiles(self, payload):
+        self.seen.append(payload)
+        return self.picks
+
+
 def setup_workflow():
-    wf = CFERPWorkflow("CASE-9")
+    # The standing claim questions and explore rounds have their own tests
+    # (test_cferp_lead_loop); here they are off so job counts stay as these tests expect.
+    wf = CFERPWorkflow("CASE-9", semantic_assistant=ProfilePicker(), claim_questions=False, max_explore_rounds=0)
     wf.register_material(event_id="MAT-E1", material=MaterialRecord(
         "DOC-1", "v1", "hash-1", "Hydraulic manual", "manual",
         content="A leaking valve can cause hydraulic pressure loss."))
@@ -27,6 +40,7 @@ def setup_workflow():
             {"profile_id": "other", "cues": [], "direction": "check undocumented alternatives"},
         ),
     )
+    wf.semantic_assistant = None
     return wf, assignments[0]
 
 
@@ -164,6 +178,22 @@ class CFERPWorkflowTests(unittest.TestCase):
         self.assertTrue(any(item.role == Role.EVIDENCE_WORKER for item in routed))
         self.assertEqual(wf.assessments, {})
 
+    def test_without_a_model_every_profile_starts(self):
+        wf = CFERPWorkflow("CASE-8")
+        wf.initialize_case(event_id="E", case_packet={"reported_claims": []}, specialist_profiles=(
+            {"profile_id": "mechanical", "cues": ["carrier beam"], "direction": "mechanical"},
+            {"profile_id": "electrical", "cues": ["motor"], "direction": "electrical"},
+            {"profile_id": "other", "cues": [], "direction": "other"}))
+        self.assertEqual({a.owner_id for a in wf.assignments.values()}, {"mechanical", "electrical", "other"})
+
+    def test_a_pick_naming_an_unknown_profile_is_not_used(self):
+        wf = CFERPWorkflow("CASE-8", semantic_assistant=ProfilePicker(("plumbing",)))
+        wf.initialize_case(event_id="E", case_packet={"reported_claims": []}, specialist_profiles=(
+            {"profile_id": "mechanical", "cues": [], "direction": "mechanical"},
+            {"profile_id": "other", "cues": [], "direction": "other"}))
+        self.assertEqual(len(wf.assignments), 2)
+        self.assertIn("profile_pick_unusable", wf.semantic_diagnostics)
+
     def test_initialization_replay_returns_same_assignments_without_duplicate_claims(self):
         wf, first = setup_workflow()
         replay = wf.initialize_case(
@@ -211,7 +241,7 @@ class CFERPWorkflowTests(unittest.TestCase):
         self.assertEqual(wf.request_responses["REQ-R"], ["R-DOC"])
         self.assertEqual(wf.lead.requests["REQ-R"].response_material_ids, ("R-DOC",))
 
-    def test_initial_selection_includes_cue_match_and_other_then_scheduler_caps(self):
+    def test_initial_selection_is_the_models_pick_plus_other_then_scheduler_caps(self):
         wf, _ = setup_workflow()
         self.assertEqual({a.owner_id for a in wf.assignments.values()}, {"mechanical", "other"})
         selected = wf.schedule()

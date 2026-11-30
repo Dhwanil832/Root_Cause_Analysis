@@ -93,8 +93,7 @@ class EngineUsesTheBudget(unittest.TestCase):
         whole = estimate_prompt_tokens(build_proposal_request(big_assignment()).context)
         proposer = ScriptedProposer([batch(), batch(proposed_propositions=[], proposed_rules=[])])
         engine = SpecialistEngine(proposer, ClingoCandidateSolver(), InMemoryRunHistoryStore(),
-                                  SpecialistConfig(max_prompt_tokens=whole // 3, max_propositions=80,
-                                                   max_rules=80))
+                                  SpecialistConfig(max_prompt_tokens=whole // 3))
         output = engine.run(big_assignment())
         self.assertLessEqual(estimate_prompt_tokens(proposer.requests[0].context), whole // 3)
         self.assertTrue(output.resource_usage["prompt_omissions"])

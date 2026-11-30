@@ -199,7 +199,7 @@ class JointAdapterTests(unittest.TestCase):
              "representation_id": "R2", "quote": "No leak was observed.", "start_offset": 0,
              "kind": "incident_observation", "modality": "reported", "scope": "event", "timing": "incident"},
         ]}
-        comparison = {"parts": [{"part_id": "p1", "findings": [
+        comparison = {"parts": [{"part_id": "p1", "about_what_was_recorded": False, "findings": [
             {"relation": "supports", "statement_ids": ["s1"], "rationale": "The inspection reports a leak.",
              "inference_bridge": "Incident observation supports occurrence.", "relevance_status": "direct",
              "scope_alignment": "match", "time_alignment": "match"},
@@ -228,7 +228,7 @@ class JointAdapterTests(unittest.TestCase):
             "source_version": "v1", "representation_id": "R1", "quote": "General mechanism.",
             "start_offset": 0, "kind": "general_mechanism", "modality": "conditional",
             "scope": "general", "timing": "unspecified"}]}
-        comparison = {"parts": [{"part_id": "p1", "findings": [{"relation": "does_not_address",
+        comparison = {"parts": [{"part_id": "p1", "about_what_was_recorded": False, "findings": [{"relation": "does_not_address",
             "statement_ids": ["s1"], "rationale": "It does not report this incident.",
             "inference_bridge": "", "relevance_status": "direct", "scope_alignment": "match",
             "time_alignment": "match"}]}]}

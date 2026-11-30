@@ -153,7 +153,7 @@ class JointFourRoleSmokeTest(unittest.TestCase):
             "start_offset": link.start_offset + self.QUOTE_FROM, "kind": "general_mechanism",
             "modality": "conditional", "scope": "general", "timing": "unspecified",
         }]}
-        comparison = {"parts": [{"part_id": "incident-leak", "findings": [{
+        comparison = {"parts": [{"part_id": "incident-leak", "about_what_was_recorded": False, "findings": [{
             "relation": "does_not_address", "statement_ids": ["s1"],
             "rationale": "The manual describes a general mechanism, not a leak during this incident.",
             "inference_bridge": "", "relevance_status": "direct",
@@ -198,7 +198,7 @@ class JointFourRoleSmokeTest(unittest.TestCase):
             "quote": revised_text, "start_offset": 0, "kind": "incident_observation",
             "modality": "reported", "scope": "incident", "timing": "incident_window",
         }]}
-        revised_comparison = {"parts": [{"part_id": "incident-leak", "findings": [{
+        revised_comparison = {"parts": [{"part_id": "incident-leak", "about_what_was_recorded": False, "findings": [{
             "relation": "contradicts", "statement_ids": ["s-rev"],
             "rationale": "The revised incident-window record says no leak was observed.",
             "inference_bridge": "This statement directly conflicts with the leak-occurrence claim.",

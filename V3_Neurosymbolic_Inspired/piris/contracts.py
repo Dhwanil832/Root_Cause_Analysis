@@ -105,6 +105,9 @@ class ItemSuggestion:
     suggested_kind: str = ""
     request_ids: tuple[str, ...] = ()
     note: str = ""
+    # Sentences in which the document says it was prepared from another document, as the
+    # model copied them: [{"quote": ..., "identifiers": [...]}]. Checked against the text.
+    origins: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +152,9 @@ class MaterialRecord:
     submission_ids: tuple[str, ...] = ()
     created_at: str = ""
     index_status: str = "pending"
+    # Word-for-word sentences naming the documents this one was prepared from
+    # (piris.origins.OriginStatement), as read by the model at Intake.
+    origin_statements: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)

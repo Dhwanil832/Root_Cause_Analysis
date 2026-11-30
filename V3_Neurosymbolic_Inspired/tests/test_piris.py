@@ -122,8 +122,10 @@ class PirisTests(unittest.TestCase):
         self.assertEqual([(x.request_id, x.basis.value) for x in suggested.links],
                          [("req-open", "model_suggested")])
         self.assertIn("i2:invalid_model_request_link_discarded", result.diagnostics)
-        interpreted_text = interpreter.calls[0][0][0].extracted_text
-        self.assertEqual(interpreted_text, "I found this in the maintenance log.")
+        # Every item is read (for origin sentences); the declared item keeps its declared link.
+        interpreted = {item.item_id: item.extracted_text for item in interpreter.calls[0][0]}
+        self.assertEqual(interpreted["i2"], "I found this in the maintenance log.")
+        self.assertEqual(len(explicit.links), 1)
 
     def test_ask_adapter_emits_only_validated_metadata_suggestion(self):
         calls = []

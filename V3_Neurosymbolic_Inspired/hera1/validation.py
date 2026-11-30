@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from typing import Any
-import re
 
 from .config import AssessorConfig
 from .contracts import AssessmentTask, EvidenceMaterial, VersionSnapshot
@@ -173,6 +172,28 @@ def check_snapshot(task: AssessmentTask, current: VersionSnapshot) -> None:
 
 _PACKET_IDS = ("material_id", "source_id", "source_version", "representation_id")
 
+# Characters a model may type in place of the source's own when it copies a quote:
+# hyphen and dash variants, curly quotes, non-breaking spaces. Each maps to one
+# character, so offsets in folded text are offsets in the source. Used only to
+# locate a quote; the saved quote is always the source's own characters.
+_LOOKALIKES = str.maketrans({
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+    "\u00a0": " ", "\u2007": " ", "\u202f": " ",
+})
+
+
+def _fold(text: str) -> str:
+    return text.translate(_LOOKALIKES)
+
+
+def _occurrences(text: str, quote: str) -> list[int]:
+    found, i = [], text.find(quote)
+    while i != -1:
+        found.append(i)
+        i = text.find(quote, i + 1)
+    return found
+
 
 def _packet_material(row: dict[str, Any], materials: tuple[EvidenceMaterial, ...]) -> EvidenceMaterial | None:
     """The packet material a citation points at, found by its quote when the copied IDs are off.
@@ -189,7 +210,7 @@ def _packet_material(row: dict[str, Any], materials: tuple[EvidenceMaterial, ...
     quote = row.get("quote")
     if not isinstance(quote, str) or len(quote.strip()) < 4:
         return None
-    holders = [m for m in materials if quote in m.text]
+    holders = [m for m in materials if _fold(quote) in _fold(m.text)]
     return holders[0] if len(holders) == 1 else None
 
 
@@ -209,11 +230,20 @@ def verify_source_spans(rows: list[dict[str, Any]], materials: tuple[EvidenceMat
         start = row.get("start_offset")
         if not isinstance(quote, str) or len(quote.strip()) < 4:
             raise ModelOutputError("source quote is missing or too short")
-        if type(start) is not int or start < 0 or material.text[start:start + len(quote)] != quote:
-            occurrences = [i for i in range(len(material.text)) if material.text.startswith(quote, i)]
-            if len(occurrences) != 1:
-                raise ModelOutputError("quote is not uniquely located in the supplied representation")
+        text, folded = material.text, _fold(quote)
+        if type(start) is not int or start < 0 or _fold(text[start:start + len(quote)]) != folded:
+            occurrences = _occurrences(_fold(text), folded)
+            if not occurrences:
+                raise ModelOutputError("quote not found in the supplied passage; copy the passage text exactly")
+            if len(occurrences) > 1:
+                raise ModelOutputError(
+                    f"quote occurs {len(occurrences)} times in the supplied passage and start_offset "
+                    "points at none of them; give the start_offset of the occurrence meant")
             start = occurrences[0]
+        if text[start:start + len(quote)] != quote:
+            # The model typed look-alike characters; keep the source's own text.
+            row = {**row, "quote": text[start:start + len(quote)], "quote_characters_folded": True}
+            quote = row["quote"]
         location = dict(material.location)
         if location.get("start_offset_missing"):
             # Do not make a snippet-local coordinate look like a source-global one.
@@ -270,50 +300,7 @@ def validate_statement_batch(raw: dict[str, Any], task: AssessmentTask, config: 
         if span in seen_spans:
             raise ModelOutputError("the same cited source span cannot be extracted as multiple statements")
         seen_spans.add(span)
-        if _says_not_recorded(row["quote"]):
-            row["modality"] = "not_recorded"
-        elif _has_clear_negation(row["quote"]):
-            row["modality"] = "negated"
     return statements
-
-
-_NOT_RECORDED = re.compile(
-    r"\b(?:not|never)\s+(?:been\s+)?(?:recorded|visible|measured|logged|configured|captured|documented|"
-    r"observed|stated|shown|available|known)\b"
-    # "No fracture was recorded" is an inspection's finding, so recorded/documented stay out here.
-    r"|\bno\b[^.;]{0,60}?\b(?:is|was|were|are)\s+(?:visible|measured|logged|configured|available)\b"
-    r"|\bno\s+(?:record|reading|measurement|sensor|channel|trace|entry|log)s?\b"
-    r"|\bcannot\s+be\s+(?:determined|told|confirmed|established|seen)\b"
-    r"|\b(?:does|did)\s+not\s+(?:show|record|state|identify|capture)\b",
-    re.IGNORECASE)
-_ABOUT_RECORDS = re.compile(
-    r"\b(?:record|recorded|records|measur\w*|visible|logged|documented|configured|sensor|captured|"
-    r"observed|unknown|uncertain|unverified|not\s+known|undetermined)\b", re.IGNORECASE)
-
-
-def _says_not_recorded(text: str) -> bool:
-    """The source says something was not recorded, seen or measured, rather than that it did not happen."""
-    return bool(_NOT_RECORDED.search(text))
-
-
-def _has_clear_negation(text: str) -> bool:
-    # Conservative surface cue only. This catches straightforward polarity
-    # reversals while avoiding broad semantic claims about negation scope.
-    return bool(re.search(
-        r"\b(?:did\s+not|does\s+not|do\s+not|was\s+not|were\s+not|is\s+not|"
-        r"are\s+not|has\s+not|have\s+not|had\s+not|never|no\s+evidence\s+of|"
-        r"without|no\s+(?:leak|failure|alarm|pressure\s+loss))\b",
-        text, flags=re.IGNORECASE))
-
-
-def _clear_time_mismatch(quote: str, claim: str) -> bool:
-    q, c = quote.casefold(), claim.casefold()
-    target_incident_time = bool(re.search(
-        r"\b(during|at the time of)\s+(?:(?:the|this|that)\s+)?(?:incident|event|accident)\b", c))
-    source_other_time = bool(re.search(
-        r"\b(?:previous|prior|next|following|last)\s+shift\b|\b(?:before|after)\s+(?:the\s+)?(?:incident|event|accident)\b",
-        q))
-    return target_incident_time and source_other_time
 
 
 def validate_comparison(raw: dict[str, Any], task: AssessmentTask, statements: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -328,7 +315,9 @@ def validate_comparison(raw: dict[str, Any], task: AssessmentTask, statements: l
     for part in parts:
         if not isinstance(part, dict):
             raise ModelOutputError("comparison part must be an object")
-        _only_keys(part, {"part_id", "findings"}, "comparison part")
+        _only_keys(part, {"part_id", "about_what_was_recorded", "findings"}, "comparison part")
+        if not isinstance(part.get("about_what_was_recorded"), bool):
+            raise ModelOutputError("comparison part about_what_was_recorded must be true or false")
         findings = part.get("findings")
         if part.get("part_id") not in expected or not isinstance(findings, list) or not findings or len(findings) > 16:
             raise ModelOutputError("comparison part requires a bounded nonempty findings array")
@@ -377,20 +366,24 @@ def validate_comparison(raw: dict[str, Any], task: AssessmentTask, statements: l
                                     "rule": "source_relevance_not_established"})
             if (finding["relation"] in {"supports", "weakens", "contradicts"}
                     and any(s["modality"] == "not_recorded" for s in linked)
-                    and not _ABOUT_RECORDS.search(spec["text"])):
+                    and not result["about_what_was_recorded"]):
                 # "No pressure is visible" does not show that pressure dropped, or that it held;
                 # it settles only a claim that is itself about what was recorded or known.
+                # Both labels are the model's: the statement's modality and whether the part
+                # is about what was recorded.
                 finding["model_relation"] = finding["relation"]
                 finding["relation"] = "insufficient_or_unclear"
                 scope_flags.append({"part_id": result["part_id"], "finding_index": finding_index,
                                     "rule": "absence_of_record_does_not_settle_the_claim"})
-            if any(_clear_time_mismatch(s["quote"], spec["text"]) for s in linked):
-                if finding["relation"] in {"supports", "weakens", "contradicts"}:
-                    finding["model_relation"] = finding["relation"]
-                    finding["relation"] = "does_not_address"
-                    finding["time_alignment"] = "mismatch"
-                    scope_flags.append({"part_id": result["part_id"], "finding_index": finding_index,
-                                        "rule": "lexical_incident_time_mismatch"})
+            if (finding["time_alignment"] == "mismatch"
+                    and finding["relation"] in {"supports", "weakens", "contradicts"}
+                    and spec["claim_type"] not in {"incident_fact", "incident_causal_link"}):
+                # The model said the passage is about a different time; incident claims
+                # handle this below with their own rule name.
+                finding["model_relation"] = finding["relation"]
+                finding["relation"] = "does_not_address"
+                scope_flags.append({"part_id": result["part_id"], "finding_index": finding_index,
+                                    "rule": "model_time_mismatch"})
             if spec["claim_type"] in {"incident_fact", "incident_causal_link"}:
                 reason = None
                 if finding["relation"] in {"supports", "weakens", "contradicts"}:

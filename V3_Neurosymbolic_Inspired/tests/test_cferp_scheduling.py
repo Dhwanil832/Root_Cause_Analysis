@@ -19,6 +19,7 @@ TEXT = "A leaking valve can cause hydraulic pressure loss."
 def _evidence_round(wf, specialist, *, need_id, slot_id, passage_id, start, end, result_id):
     """One real Specialist -> Worker -> Assessor pass that annotates claim H1."""
     wf.start_assignment(specialist.assignment_id)
+    specialist = wf.assignments[specialist.assignment_id]  # refreshed as it started
     claims = [{"claim_id": "H1", "text": "A valve leaked", "branch_id": "B1",
                "kind": "incident_event", "parent_claim_ids": ["H0"]}] if "H1" not in wf.claims else []
     wf.submit_specialist_result(RoleResult(f"SR-{result_id}", specialist.assignment_id, Role.SPECIALIST,
@@ -28,6 +29,7 @@ def _evidence_round(wf, specialist, *, need_id, slot_id, passage_id, start, end,
               if a.role == Role.EVIDENCE_WORKER and need_id in a.need_ids
               and wf.lead.work[a.assignment_id].state == JobState.QUEUED)
     wf.start_assignment(ew.assignment_id)
+    ew = wf.assignments[ew.assignment_id]
     assessor, = wf.submit_worker_result(RoleResult(f"EW-{result_id}", ew.assignment_id,
         Role.EVIDENCE_WORKER, ew.manifest, {"packets": [{"packet_id": f"P-{result_id}",
             "covered_slot_ids": [slot_id], "candidate_links": [{"claim_id": "H1", "material_id": "DOC-1",

@@ -21,6 +21,7 @@ from piris import (
     IntakeAssignment, IntakeEngine, ParserRouter, RequestReference,
 )
 
+from .model_recording import RecordingModel
 from .v3_bridge import V3PackageBridge
 
 
@@ -29,6 +30,22 @@ Return JSON only: {\"match_ids\":[\"...\"]}. Select only IDs from the supplied
 candidate list that this new material may relate to. This is a routing hint,
 not an evidence judgment. Do not create IDs, merge requests, decide what a
 document proves, or change the board."""
+
+_LEAD_DUPLICATE_SYSTEM = """You keep an investigation board free of repeats.
+Return JSON only: {"claims":[{"new_id":"...","same_as":"..." or null}],
+"questions":[{"new_id":"...","same_as":"..." or null}]}, one entry per new item.
+A new claim is the same as an existing claim only when it states the same thing about
+the same subject: same event or condition, same polarity, same time and place. A claim
+that is narrower, broader, or differs in any detail is not the same; give null. A claim
+that states only part of an existing claim, or adds a cause, explanation or label to it,
+is not the same either. Treat
+new questions against existing questions the same way. Use only supplied IDs. Do not
+judge whether any claim is true."""
+
+_LEAD_PROFILE_SYSTEM = """You choose which specialist directions an investigation starts with.
+Return JSON only: {"profile_ids":["..."]}. Pick each supplied profile whose direction
+could plausibly explain the case as described in the case packet. Use only supplied
+profile IDs. Do not judge what caused the case."""
 
 _LEAD_ASSIGNMENT_SYSTEM = """You may clarify an ambiguous Lead task without widening it.
 Return JSON with only these fields: purpose, target_ids, need_ids,
@@ -52,6 +69,19 @@ class ModelLeadSemanticAssistant:
         if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
             raise ValueError("Lead semantic matcher must return a match_ids string list")
         return tuple(ids)
+
+    def find_duplicates(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = self.model.ask("cferp_find_duplicates", _LEAD_DUPLICATE_SYSTEM, payload)
+        if not isinstance(result, dict):
+            raise ValueError("Lead duplicate check must return a JSON object")
+        return result
+
+    def pick_profiles(self, payload: dict[str, Any]) -> list[str]:
+        result = self.model.ask("cferp_pick_profiles", _LEAD_PROFILE_SYSTEM, payload)
+        ids = result.get("profile_ids") if isinstance(result, dict) else None
+        if not isinstance(ids, list):
+            raise ValueError("Lead profile pick must return a profile_ids list")
+        return ids
 
     def clarify_assignment(self, assignment: Any) -> dict[str, Any]:
         result = self.model.ask("cferp_assignment_clarification", _LEAD_ASSIGNMENT_SYSTEM, {
@@ -114,16 +144,22 @@ class V3CaseRuntime:
                         response_format: str = "off",
                         enable_intake_interpreter: bool = True,
                         enable_lead_semantics: bool = True,
-                        retriever: Any | None = None) -> "V3CaseRuntime":
-        """Build the standalone V3 runtime around the archive's OpenRouter client."""
+                        max_open_hypotheses: int = 12,
+                        retriever: Any | None = None,
+                        replay: Any | None = None, replay_miss: str = "stop") -> "V3CaseRuntime":
+        """Build the standalone V3 runtime around the archive's OpenRouter client.
+
+        Every model call is recorded (see ``orchestration.model_recording``);
+        ``replay`` takes the ``model_exchanges`` of an earlier run to answer from.
+        """
         from shared.llm.client import ChatCompletionsModel
 
-        model_client = ChatCompletionsModel(
+        model_client = RecordingModel(ChatCompletionsModel(
             provider="openrouter", model=model, base_url=base_url,
             timeout=timeout, retries=retries, response_format=response_format,
-        )
+        ), replay, on_miss=replay_miss)
         assistant = ModelLeadSemanticAssistant(model_client) if enable_lead_semantics else None
-        workflow = CFERPWorkflow(case_id, semantic_assistant=assistant)
+        workflow = CFERPWorkflow(case_id, semantic_assistant=assistant, max_open_hypotheses=max_open_hypotheses)
         intake = IntakeEngine(
             parser=ParserRouter(), indexer=InMemoryMaterialIndexer(),
             interpreter=AskIntakeInterpreter(model_client.ask) if enable_intake_interpreter else None,
@@ -151,7 +187,13 @@ class V3CaseRuntime:
                     assessor_reuse_judgments: bool = True,
                     enable_intake_interpreter: bool = True,
                     enable_lead_semantics: bool = True,
-                    retriever: Any | None = None) -> "V3CaseRuntime":
+                    max_open_hypotheses: int = 12,
+                    lead_loop: str = "v05",
+                    belief_settings: dict[str, Any] | None = None,
+                    retriever: Any | None = None,
+                    seed: int | None = None,
+                    replay: Any | None = None, replay_miss: str = "stop",
+                    retrieval_mode: str = "search") -> "V3CaseRuntime":
         """Build V3 around the native local Ollama ``/api/chat`` adapter.
 
         With ``structured_output`` the SAHS proposal and HERA extract/compare
@@ -165,24 +207,35 @@ class V3CaseRuntime:
         effort for every role (``None``: the model's default).
         ``assessor_reuse_judgments`` makes HERA reuse its judgment when the same
         claim and passage are assessed again, for example for another need.
+        ``seed`` is sent as Ollama's sampling seed (``None``: Ollama picks one).
+        Every model call is recorded (see ``orchestration.model_recording``);
+        ``replay`` takes the ``model_exchanges`` of an earlier run to answer from,
+        and ``replay_miss`` (``stop`` or ``live``) says what to do when a call has
+        no recorded reply. ``retrieval_mode`` is the Evidence Worker's ``search``
+        (word search shortlist, then grading) or ``read`` (the model reads every
+        available passage).
         """
         from shared.llm.factory import create_model_client
         from hera1.config import AssessorConfig
         from hera1.schemas import HERA_TASK_SCHEMAS
+        from ewv3.config import WorkerConfig
         from ewv3.prompts import EWV3_TASK_SCHEMAS
         from sahs.config import SpecialistConfig
         from sahs.prompt_builder import PROPOSAL_FORMAT_SCHEMA
+        from sahs.belief_calls import BELIEF_TASK_SCHEMAS
 
-        model_client = create_model_client(
+        model_client = RecordingModel(create_model_client(
             provider="ollama_native", model=model, base_url=base_url,
             timeout=timeout, retries=retries, response_format=response_format,
             temperature=temperature, keep_alive=keep_alive,
-            task_schemas=({"sahs_proposal": PROPOSAL_FORMAT_SCHEMA, **HERA_TASK_SCHEMAS, **EWV3_TASK_SCHEMAS}
+            task_schemas=({"sahs_proposal": PROPOSAL_FORMAT_SCHEMA, **HERA_TASK_SCHEMAS, **EWV3_TASK_SCHEMAS,
+                           **BELIEF_TASK_SCHEMAS}
                           if structured_output else None),
-            schema_retries=schema_retries, num_ctx=num_ctx, think=think,
-        )
+            schema_retries=schema_retries, num_ctx=num_ctx, think=think, seed=seed,
+        ), replay, on_miss=replay_miss)
         assistant = ModelLeadSemanticAssistant(model_client) if enable_lead_semantics else None
-        workflow = CFERPWorkflow(case_id, semantic_assistant=assistant)
+        workflow = CFERPWorkflow(case_id, semantic_assistant=assistant, max_open_hypotheses=max_open_hypotheses,
+                                 lead_loop=lead_loop, belief_settings=belief_settings)
         intake = IntakeEngine(
             parser=ParserRouter(), indexer=InMemoryMaterialIndexer(),
             interpreter=AskIntakeInterpreter(model_client.ask) if enable_intake_interpreter else None,
@@ -195,6 +248,9 @@ class V3CaseRuntime:
                 max_prompt_tokens=num_ctx - answer_reserve_tokens if num_ctx and answer_reserve_tokens else None),
             assessor_config=AssessorConfig(max_output_retries=assessor_output_retries,
                                            reuse_identical_judgments=assessor_reuse_judgments),
+            # In the Graph-of-States loop the Specialist names the tests to request.
+            worker_config=WorkerConfig(retrieval_mode=retrieval_mode,
+                                       max_request_calls=0 if lead_loop == "gos" else 1),
         )
         return cls(workflow, intake, bridge, model_client=model_client)
 
@@ -357,6 +413,9 @@ class V3CaseRuntime:
             "index_status": material.index_status,
             "source_map": source_map,
             "warnings": list(extraction.warnings),
+            "origin_statements": [{"quote": st.quote, "start_offset": st.start_offset,
+                                   "identifiers": list(st.identifiers)}
+                                  for st in getattr(material, "origin_statements", ())],
         }
         return LeadMaterialRecord(
             material_id=material.material_id,
@@ -396,6 +455,7 @@ class V3CaseRuntime:
                     row for rows in workflow.candidate_memberships.values() for row in rows
                 ),
                 "assessments": tuple(workflow.assessments.values()),
+                "claim_standing": dict(workflow.claim_standing),
                 "needs": tuple(workflow.lead.needs.values()),
                 "requests": tuple(workflow.lead.requests.values()),
                 "materials": tuple(workflow.materials.values()),
@@ -406,6 +466,8 @@ class V3CaseRuntime:
             "intake_submissions": tuple(self.intake_results),
             "model_calls": tuple(getattr(self.model_client, "calls", ())),
             "model_raw_responses": tuple(getattr(self.model_client, "raw_responses", ())),
+            "model_exchanges": tuple(getattr(self.model_client, "exchanges", ())),
+            "replay_misses": tuple(getattr(self.model_client, "misses", ())),
             "job_failures": tuple(getattr(self.bridge, "job_failures", ())),
             "outward_requests_require_operator_dispatch": True,
         }

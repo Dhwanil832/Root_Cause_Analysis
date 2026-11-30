@@ -22,41 +22,6 @@ from .contracts import (
 from .engine import CFERPError, CFERPLead
 
 
-_NEGATORS = frozenset({"not", "no", "never", "without", "none", "nor", "neither", "cannot", "unable"})
-
-
-def statement_meaning(text: str) -> tuple[bool, frozenset[str]] | None:
-    """Polarity and stemmed content terms; two statements with the same meaning say the same thing.
-
-    Deliberately strict: "pressure was nominal" and "pressure was low" differ by a
-    term, and "plate was engaged" and "plate was not engaged" differ in polarity.
-    """
-    from ewv3.retrieval import content_terms
-    words = re.findall(r"[a-z']+", text.casefold())
-    terms = frozenset(content_terms(text))
-    if len(terms) < 2:
-        return None
-    return any(w in _NEGATORS or w.endswith("n't") for w in words), terms
-
-
-def _question_signature(slots: Iterable[Any], source_scope: Iterable[str] = ()) -> tuple | None:
-    """What a need asks: each slot's meaning and record constraints, plus its source scope.
-
-    None when any question is too short to compare, so it is never folded.
-    """
-    rows = []
-    for slot in slots:
-        get = slot.get if isinstance(slot, dict) else lambda key, default=None: getattr(slot, key, default)
-        meaning = statement_meaning(str(get("description", "") or ""))
-        if meaning is None:
-            return None
-        rows.append((meaning, get("entity_id"), get("time_scope"), get("record_type"),
-                     tuple(sorted(get("required_fields", ()) or ()))))
-    if not rows:
-        return None
-    return frozenset(rows), tuple(sorted(str(s) for s in source_scope))
-
-
 class BranchState(StrEnum):
     ACTIVE = "active"
     INACTIVE = "inactive"
@@ -253,7 +218,10 @@ class CFERPWorkflow:
 
     def __init__(self, case_id: str, *, lead: CFERPLead | None = None,
                  semantic_assistant: LeadSemanticAssistant | None = None,
-                 budgets: dict[str, int] | None = None):
+                 budgets: dict[str, int] | None = None,
+                 max_open_hypotheses: int = 12, claim_questions: bool = True,
+                 max_explore_rounds: int = 3, lead_loop: str = "v05",
+                 belief_settings: dict[str, Any] | None = None):
         self.lead = lead or CFERPLead(case_id)
         if self.lead.case_id != case_id:
             raise CFERPError("workflow case_id must match its CFERPLead")
@@ -287,6 +255,32 @@ class CFERPWorkflow:
         # A proposed need asking what an open need already asks is folded the same way.
         self.claim_aliases: dict[str, str] = {}
         self.claim_statuses: dict[str, str] = {}  # last status recorded per claim (v0.5 Step 1)
+        # The Specialist's latest decision on each claim it reviewed. A withdrawn claim, or
+        # one replaced by a narrower claim, is closed: no more searches, checks or reviews.
+        self.claim_standing: dict[str, dict[str, Any]] = {}
+        # Claims with Assessor results not yet reviewed by the Specialist. One review is
+        # queued per claim once its searches and checks have all settled.
+        self.review_pending: dict[str, str] = {}
+        # Open hypotheses the case may hold at once; the Specialist is told the room left.
+        if max_open_hypotheses < 1:
+            raise CFERPError("max_open_hypotheses must be positive")
+        self.max_open_hypotheses = max_open_hypotheses
+        # When the case goes quiet with room left, the Specialist is asked for new
+        # explanations, at most this many times.
+        self.max_explore_rounds = max_explore_rounds
+        # Each proposed claim gets a standing question so it is read against every document.
+        self.claim_questions = claim_questions
+        # "v05": Specialist profiles, standing questions, reviews and explore rounds.
+        # "gos": the Graph-of-States loop in cferp.gos_loop drives the case instead.
+        if lead_loop not in {"v05", "gos"}:
+            raise CFERPError("lead_loop must be v05 or gos")
+        self.lead_loop = lead_loop
+        self.belief_settings = dict(belief_settings or {})
+        self.gos = None
+        if lead_loop == "gos":
+            self.claim_questions, self.max_explore_rounds = False, 0
+        self.explore_rounds = 0
+        self.case_packet: dict[str, Any] | None = None
         self.need_aliases: dict[str, str] = {}
         self.reassessment_queue: set[tuple[str, str, str]] = set()
         self.match_suggestions: dict[str, tuple[str, ...]] = {}
@@ -327,11 +321,11 @@ class CFERPWorkflow:
     def initialize_case(self, *, event_id: str, case_packet: dict[str, Any],
                         specialist_profiles: Iterable[dict[str, Any]],
                         other_profile_id: str = "other") -> tuple[Assignment, ...]:
-        """Register initial reported claims and launch cue-selected Specialists.
+        """Register initial reported claims and launch the Specialists that fit the case.
 
-        Profile entries have {profile_id, cues, direction, owner_id?}. Exact
-        normalized cue substring matches launch a profile; ``Other`` is always
-        launched as the undocumented-cause coverage profile when configured.
+        Profile entries have {profile_id, cues, direction, owner_id?}. The model picks the
+        profiles whose direction fits the case packet; ``Other`` is always launched as the
+        undocumented-cause coverage profile.
         """
         profiles = tuple(specialist_profiles)
         if not profiles:
@@ -356,6 +350,7 @@ class CFERPWorkflow:
         if event is not None:
             raise CFERPError("event ID is already used by a different Lead event")
         self._event(event_id, "case_initialized", init_payload)
+        self.case_packet = deepcopy(case_packet)
         for record in reported:
             claim_id = str(record["claim_id"])
             if claim_id in self.claims:
@@ -365,15 +360,14 @@ class CFERPWorkflow:
                 str(record.get("kind", "case_claim")), "reported",
                 provenance=tuple(record.get("provenance", ())),
             )
-        text = " ".join(str(v) for v in case_packet.values()).casefold()
-        selected = []
-        for profile in profiles:
-            pid = str(profile["profile_id"])
-            cues = tuple(str(c).casefold() for c in profile.get("cues", ()))
-            if pid == other_profile_id or any(cue and cue in text for cue in cues):
-                selected.append(profile)
-        if not selected and profiles:
-            selected = [profiles[0]]
+        if self.lead_loop == "gos":
+            from .gos_loop import GosLoop
+            self.gos = GosLoop(self, **self.belief_settings)
+            self.gos.begin()
+            self._initialization_events[event_id] = (init_fingerprint, (self.gos.pending_job,))
+            self._queue_available()
+            return (self.assignments[self.gos.pending_job],)
+        selected = self._pick_profiles(case_packet, profiles, other_profile_id)
         launched = []
         for profile in selected:
             assignment = self._assignment(
@@ -393,6 +387,26 @@ class CFERPWorkflow:
         self._queue_available()
         return tuple(launched)
 
+    def _pick_profiles(self, case_packet: dict[str, Any], profiles: tuple[dict[str, Any], ...],
+                       other_profile_id: str) -> list[dict[str, Any]]:
+        """The model picks which Specialist directions fit the case; Other always runs.
+
+        Without a model helper, or when its answer cannot be used, every profile runs."""
+        picker = getattr(self.semantic_assistant, "pick_profiles", None)
+        if picker is not None:
+            try:
+                picked = picker({"case_packet": case_packet, "profiles": [
+                    {"profile_id": str(p["profile_id"]), "direction": str(p.get("direction", ""))}
+                    for p in profiles if str(p["profile_id"]) != other_profile_id]})
+                known = {str(p["profile_id"]) for p in profiles}
+                if isinstance(picked, (list, tuple)) and all(isinstance(x, str) and x in known for x in picked):
+                    chosen = set(picked) | {other_profile_id}
+                    return [p for p in profiles if str(p["profile_id"]) in chosen]
+                self.semantic_diagnostics.append("profile_pick_unusable")
+            except Exception as exc:
+                self.semantic_diagnostics.append(f"profile_pick_failed:{type(exc).__name__}")
+        return list(profiles)
+
     def _current(self, manifest: VersionManifest) -> bool:
         return manifest == self.lead.manifest()
 
@@ -400,6 +414,111 @@ class CFERPWorkflow:
         """Use dependency invalidation, not a global-version mismatch, for results."""
         work_item = self.lead.work.get(assignment.assignment_id)
         return work_item is not None and work_item.state != JobState.STALE
+
+    CLOSED_STANDINGS = frozenset({"withdrawn", "replaced"})
+
+    def claim_is_live(self, claim_id: str) -> bool:
+        """Open for work: on the board, not withdrawn or replaced, and on an active branch."""
+        claim = self.claims.get(claim_id)
+        if claim is None or self.claim_standing.get(claim_id, {}).get("state") in self.CLOSED_STANDINGS:
+            return False
+        branch = self.branches.get(claim.branch_id)
+        return branch is None or branch.state == BranchState.ACTIVE
+
+    def open_hypothesis_ids(self) -> tuple[str, ...]:
+        """Live claims other than the reported incident claims, which are given."""
+        return tuple(cid for cid, claim in self.claims.items()
+                     if claim.incident_status != "reported" and self.claim_is_live(cid))
+
+    def hypothesis_room(self, assignment: Assignment | None = None) -> int:
+        """New hypotheses the case can take. Specialists starting the case share the room."""
+        room = max(0, self.max_open_hypotheses - len(self.open_hypothesis_ids()))
+        if assignment is not None and assignment.context.get("mode") == "initial":
+            starting = sum(1 for wid, item in self.lead.work.items()
+                           if item.role == Role.SPECIALIST and item.state in {JobState.QUEUED, JobState.RUNNING}
+                           and self.assignments.get(wid) is not None
+                           and self.assignments[wid].context.get("mode") == "initial")
+            room //= max(1, starting)
+        return room
+
+    def _open_claim_question(self, claim: Claim) -> None:
+        """Every proposed claim gets one standing question, so it is read against every
+        document (and again as documents arrive), whether or not the Specialist also
+        wrote questions for it. Reported incident claims are given and not searched."""
+        if claim.incident_status == "reported" or not self.claim_questions:
+            return
+        need_id = f"claim:{claim.claim_id}"
+        if need_id in self.lead.needs:
+            return
+        self.lead.add_need(Need(need_id, "claim_check", claim.claim_id, (claim.claim_id,), (
+            InformationSlot(f"{need_id}:passages", f"Passages that bear on the claim: {claim.text}"),)))
+
+    def _apply_claim_decisions(self, decisions: Iterable[dict[str, Any]], assignment: Assignment,
+                               result_id: str) -> None:
+        """Record the Specialist's keep / narrow / withdraw / alternative decisions.
+
+        The model decides; this only books it. Withdraw closes the claim, narrow closes it
+        in favour of its replacement claims, keep and alternative leave it open. A reported
+        incident claim is given, so it is never closed."""
+        closed: list[str] = []
+        for row in decisions:
+            claim_id = self.claim_aliases.get(str(row.get("proposition_id")), str(row.get("proposition_id")))
+            if claim_id not in self.claims:
+                continue
+            action = str(row.get("action"))
+            replacements = tuple(dict.fromkeys(
+                self.claim_aliases.get(str(r), str(r)) for r in row.get("replacement_ids", ())
+                if self.claim_aliases.get(str(r), str(r)) in self.claims))
+            state = {"withdraw": "withdrawn", "narrow": "replaced"}.get(action, "open")
+            if (state == "replaced" and not replacements) or self.claims[claim_id].incident_status == "reported":
+                state = "open"
+            if self.claim_standing.get(claim_id, {}).get("state") in self.CLOSED_STANDINGS:
+                continue  # already closed by an earlier decision
+            record = {"state": state, "action": action, "replacement_ids": replacements,
+                      "annotation_ids": tuple(row.get("annotation_ids", ())), "reason": str(row.get("reason", "")),
+                      "assignment_id": assignment.assignment_id, "result_id": result_id}
+            self.claim_standing[claim_id] = record
+            self._event(f"{result_id}:decision:{claim_id}", "claim_decision", {"claim_id": claim_id, **record})
+            if state in self.CLOSED_STANDINGS:
+                closed.append(claim_id)
+                self.review_pending.pop(claim_id, None)
+        if closed:
+            self._retire_work_for(closed, f"Specialist closed {', '.join(closed)}")
+
+    def _retire_work_for(self, claim_ids: Iterable[str], reason: str) -> None:
+        """Stop open needs, unsent requests and queued work that only serve closed claims."""
+        closed = set(claim_ids)
+
+        def only_closed(targets: Iterable[str]) -> bool:
+            known = [t for t in targets if t in self.claims]
+            return bool(known) and bool(closed & set(known)) and not any(self.claim_is_live(t) for t in known)
+
+        for need in tuple(self.lead.needs.values()):
+            if only_closed(need.target_ids):
+                updates = {slot.slot_id: (SlotState.SUPERSEDED, ()) for slot in need.slots
+                           if slot.state in {SlotState.OPEN, SlotState.IN_PROCESS}}
+                if updates:
+                    self.lead.update_need_slots(need.need_id, updates)
+        for request_id, request in tuple(self.lead.requests.items()):
+            if not only_closed(request.target_ids):
+                continue
+            # A request already partly answered, or being withdrawn, is left to finish: its
+            # reply is simply recorded. Closing a claim never stops the run.
+            try:
+                if request.state in {RequestDisposition.SENT, RequestDisposition.WAITING_RESPONSE,
+                                     RequestDisposition.DISPATCH_PENDING}:
+                    self.lead.submit_dispatch(request_id, "withdraw")
+                elif request.state in {RequestDisposition.PROPOSED, RequestDisposition.ASSESSOR_REVIEW,
+                                       RequestDisposition.REVISION, RequestDisposition.APPROVED,
+                                       RequestDisposition.READY_TO_SEND, RequestDisposition.DISPATCH_FAILED}:
+                    self.lead.supersede_unsent_request(request_id, reason=reason)
+            except CFERPError as exc:
+                self.semantic_diagnostics.append(f"request_not_retired:{request_id}:{exc}")
+        for wid, item in tuple(self.lead.work.items()):
+            if item.state not in {JobState.QUEUED, JobState.STALE} or self.lead.is_executing(wid):
+                continue
+            if only_closed(item.target_ids):
+                self.lead.transition_work(wid, JobState.SUPERSEDED, result_ref=item.result_ref, reason=reason)
 
     def _validate_result(self, result: RoleResult, expected_role: Role) -> Assignment:
         if result.role != expected_role:
@@ -532,6 +651,8 @@ class CFERPWorkflow:
                 "provenance_complete": True,
             })
         self.lead.finish_work(assignment.assignment_id, state=JobState.RETURNED, result_ref=result.result_id)
+        for claim in new_claims:
+            self._open_claim_question(claim)
         for index, raw_need in enumerate(payload.get("needs", ())):
             need = self._need_from_payload(raw_need, result.result_id, index)
             if need.need_id not in self.lead.needs:
@@ -546,6 +667,7 @@ class CFERPWorkflow:
                 self.apply_branch_decision(branch_id, BranchState(str(operation["state"])),
                     reason=str(operation["reason"]),
                     related_branch_ids=tuple(operation.get("related_branch_ids", ())))
+        self._apply_claim_decisions(payload.get("claim_decisions", ()), assignment, result.result_id)
         self._queue_available()
         return tuple(self.assignments[aid] for aid in self.assignments if aid not in before)
 
@@ -556,26 +678,16 @@ class CFERPWorkflow:
         needs, and every arriving document is searched once per copy. References
         to a folded claim are rewritten to the board claim; nothing else changes.
         """
-        meanings: dict[tuple[bool, frozenset[str]], str] = {}
-        for claim_id, claim in self.claims.items():
-            meaning = statement_meaning(claim.text)
-            if meaning is not None:
-                meanings.setdefault(meaning, claim_id)
-        aliases: dict[str, str] = {}
-        for row in payload.get("claims", ()):
-            claim_id = str(row["claim_id"])
-            if claim_id in self.claims:
-                continue
-            if claim_id in self.claim_aliases:
-                aliases[claim_id] = self.claim_aliases[claim_id]
-                continue
-            meaning = statement_meaning(str(row["text"]))
-            if meaning is None:
-                continue
-            if meaning in meanings:
-                aliases[claim_id] = meanings[meaning]
-            else:
-                meanings[meaning] = claim_id
+        new_claims = [row for row in payload.get("claims", ()) if str(row["claim_id"]) not in self.claims]
+        aliases: dict[str, str] = {str(row["claim_id"]): self.claim_aliases[str(row["claim_id"])]
+                                   for row in new_claims if str(row["claim_id"]) in self.claim_aliases}
+        open_needs = [need for need in self.lead.needs.values() if need.state not in {
+            NeedState.RESOLVED, NeedState.RESOLVED_BY_MATERIAL, NeedState.SUPERSEDED, NeedState.REJECTED}]
+        new_needs = [(kind, index, raw) for kind in ("needs", "clarifications")
+                     for index, raw in enumerate(payload.get(kind, ()))]
+        same_claims, same_needs = self._model_duplicates(
+            [row for row in new_claims if str(row["claim_id"]) not in aliases], new_needs, open_needs)
+        aliases.update(same_claims)
         every_alias = {**self.claim_aliases, **aliases}
 
         def rename(ids: Iterable[Any]) -> list[str]:
@@ -603,30 +715,24 @@ class CFERPWorkflow:
                 continue  # folding made it a claim causing itself
             links.append(raw)
 
-        asked: dict[tuple, tuple[str, frozenset[str]]] = {}
-        for need in self.lead.needs.values():
-            signature = _question_signature(need.slots, need.source_scope)
-            if signature is not None and need.state not in {
-                    NeedState.RESOLVED, NeedState.RESOLVED_BY_MATERIAL,
-                    NeedState.SUPERSEDED, NeedState.REJECTED}:
-                asked.setdefault(signature, (need.need_id, frozenset(need.target_ids)))
+        need_targets = {need.need_id: (frozenset(need.target_ids), tuple(sorted(need.source_scope)))
+                        for need in open_needs}
         folded_needs: dict[str, str] = {}
         kept_needs: dict[str, list[dict[str, Any]]] = {"needs": [], "clarifications": []}
-        for kind in kept_needs:
-            for index, raw in enumerate(payload.get(kind, ())):
-                raw = renamed(raw, "target_ids", "related_claim_ids")
-                need_id = str(raw.get("need_id") or raw.get("clarification_id") or f"{kind}:{index}")
-                targets = frozenset(raw.get("target_ids") or raw.get("related_claim_ids") or ())
-                signature = _question_signature(
-                    raw.get("slots") or [{"description": raw.get("description", raw.get("question", ""))}],
-                    raw.get("source_scope", ()))
-                prior = asked.get(signature) if signature is not None else None
-                if prior is not None and targets <= prior[1] and need_id not in self.lead.needs:
-                    folded_needs[need_id] = prior[0]
-                    continue
-                if signature is not None:
-                    asked.setdefault(signature, (need_id, targets))
-                kept_needs[kind].append(raw)
+        for kind, index, raw in new_needs:
+            raw = renamed(raw, "target_ids", "related_claim_ids")
+            need_id = str(raw.get("need_id") or raw.get("clarification_id") or f"{kind}:{index}")
+            targets = frozenset(raw.get("target_ids") or raw.get("related_claim_ids") or ())
+            prior = same_needs.get(need_id)
+            # The model says the question is the same; it is folded only when the open
+            # need already serves every claim this one is for, over the same documents.
+            prior_targets, prior_scope = need_targets.get(prior, (frozenset(), ()))
+            if prior is not None and targets <= prior_targets \
+                    and tuple(sorted(str(x) for x in raw.get("source_scope", ()))) == prior_scope \
+                    and need_id not in self.lead.needs:
+                folded_needs[need_id] = prior
+                continue
+            kept_needs[kind].append(raw)
 
         if not (every_alias or folded_needs):
             return payload
@@ -640,6 +746,54 @@ class CFERPWorkflow:
         memberships = [renamed(m, "proposition_ids") for m in payload.get("candidate_memberships", ())]
         return {**payload, "claims": claims, "causal_links": links, **kept_needs,
                 "candidate_memberships": memberships}
+
+    def _model_duplicates(self, new_claims: list[dict[str, Any]], new_needs: list[tuple[str, int, dict[str, Any]]],
+                          open_needs: list[Need]) -> tuple[dict[str, str], dict[str, str]]:
+        """Ask the model which new claims and questions restate ones already on the board.
+
+        The model judges sameness; code only checks the IDs it returns. Without a model
+        helper nothing is folded."""
+        finder = getattr(self.semantic_assistant, "find_duplicates", None)
+        # The case's reported incident claims are given, not proposed: a Specialist claim
+        # is never folded into one (a summary of what was reported seems to contain anything).
+        foldable = {cid: claim for cid, claim in self.claims.items() if claim.incident_status != "reported"}
+        if finder is None or not ((new_claims and foldable) or (new_needs and open_needs)):
+            return {}, {}
+        payload = {
+            "new_claims": [{"id": str(row["claim_id"]), "text": str(row.get("text", ""))} for row in new_claims],
+            "existing_claims": [{"id": cid, "text": claim.text,
+                                 **({"standing": self.claim_standing[cid]["state"]} if cid in self.claim_standing else {})}
+                                for cid, claim in foldable.items()],
+            "new_questions": [{"id": str(raw.get("need_id") or raw.get("clarification_id") or f"{kind}:{index}"),
+                               "text": " ; ".join(str(slot.get("description", "")) for slot in raw.get("slots", ()))
+                               or str(raw.get("description", raw.get("question", "")))}
+                              for kind, index, raw in new_needs],
+            "existing_questions": [{"id": need.need_id, "text": " ; ".join(slot.description for slot in need.slots)}
+                                   for need in open_needs],
+        }
+        try:
+            raw = finder(payload)
+        except Exception as exc:
+            self.semantic_diagnostics.append(f"duplicate_check_failed:{type(exc).__name__}")
+            return {}, {}
+
+        def pairs(key: str, new_ids: set[str], old_ids: set[str]) -> dict[str, str]:
+            out = {}
+            for row in (raw.get(key) if isinstance(raw, dict) else None) or ():
+                if not isinstance(row, dict):
+                    continue
+                new_id, same = str(row.get("new_id")), row.get("same_as")
+                if same is None:
+                    continue
+                if new_id in new_ids and str(same) in old_ids and new_id != str(same):
+                    out[new_id] = str(same)
+                else:
+                    self.semantic_diagnostics.append(f"duplicate_check_unknown_id:{new_id}->{same}")
+            return out
+
+        claims = pairs("claims", {r["id"] for r in payload["new_claims"]}, set(foldable))
+        needs = pairs("questions", {r["id"] for r in payload["new_questions"]}, {n.need_id for n in open_needs})
+        return claims, needs
 
     def _prevalidate_specialist_payload(self, payload: dict[str, Any]) -> None:
         claims = tuple(payload.get("claims", ()))
@@ -1134,6 +1288,10 @@ class CFERPWorkflow:
                 )
             elif source_work_id and source_work_id in self.lead.work and disposition == "reject":
                 self.lead.transition_work(source_work_id, JobState.COMPLETE, result_ref=result.result_id)
+            elif self.gos is not None and disposition == "revise" and request_id.startswith("test:"):
+                # A Graph-of-States test request: the Specialist who wrote it rewrites it.
+                self.gos.request_revision(request_id, str(payload.get("feedback", "")),
+                                          str(payload.get("revised_request", "")))
             # Passing is eligibility only; the Lead still explicitly sends it.
         elif payload.get("task_kind") == "clarification_review":
             clarification_id = str(payload["clarification_id"])
@@ -1218,35 +1376,32 @@ class CFERPWorkflow:
                 if row.get("claim_id")
             )),
         })
-        # New/changed annotations trigger focused Specialist review. Assessment
+        # New annotations put the claim up for one Specialist review, queued once the
+        # claim's searches and checks have all settled (see _queue_reviews). Assessment
         # effects never directly change branch state.
-        created = []
         affected_claims = tuple(dict.fromkeys(
             str(row.get("claim_id")) for row in payload.get("assessments", (payload,))
             if row.get("claim_id") in self.claims
         ))
         if affected_claims and payload.get("task_kind") not in {"request_review", "clarification_review"}:
-            self._supersede_pending_revisits(affected_claims, result.result_id)
-            created.append(self._assignment(
-                role=Role.SPECIALIST, owner_id="lead-routed", purpose=REVISIT_PURPOSE,
-                target_ids=affected_claims,
-                dependencies=tuple((*affected_claims, *self._material_dependencies(()),
-                                    *(f"assessment:{aid}" for aid in self.assessments))),
-                context={"mode": "revision", "assessor_annotations": tuple(
-                    a for a in self.assessments.values() if a.claim_id in affected_claims
-                ), "source_catalog": tuple(self.materials.values())}, priority_tier=2,
-            ))
+            for claim_id in affected_claims:
+                if self.claim_is_live(claim_id):
+                    self.review_pending[claim_id] = result.result_id
         if payload.get("task_kind") not in {"request_review", "clarification_review"}:
             self._record_claim_statuses(affected_claims, result.result_id)
         self._queue_available()
         self._settle_source_worker(assignment.context.get("source_work_item_id"))
+        if self.gos is not None:
+            self.gos.step()
+        else:
+            self._queue_reviews()  # settling the Worker pass may leave its claims ready for review
         return tuple(self.assignments[aid] for aid in self.assignments if aid not in before)
 
     def origins(self) -> dict[str, str]:
-        """Which material was prepared from which, by Intake's rule on the materials' text."""
+        """Which material was prepared from which, from the origin sentences Intake recorded."""
         from .status import material_origins
-        return material_origins({"material_id": m.material_id, "content": m.content}
-                                for m in self.materials.values())
+        return material_origins({"material_id": m.material_id, "content": m.content,
+                                 "metadata": m.metadata} for m in self.materials.values())
 
     def claim_status(self, claim_id: str) -> dict[str, Any]:
         """The claim's status by the fixed rules in ``cferp.status``."""
@@ -1442,7 +1597,7 @@ class CFERPWorkflow:
             if not open_need_ids:
                 active_claims = tuple(dict.fromkeys(
                     claim_id for branch in self.branches.values() if branch.state == BranchState.ACTIVE
-                    for claim_id in branch.claim_ids
+                    for claim_id in branch.claim_ids if self.claim_is_live(claim_id)
                 ))
                 material = replace(material, related_claim_ids=tuple(dict.fromkeys(
                     (*material.related_claim_ids, *active_claims))))
@@ -1473,7 +1628,7 @@ class CFERPWorkflow:
                     self.reassessment_queue.add((assessment.assessment_id, assessment.claim_id, material.material_id))
                     affected.append(assessment.claim_id)
         for claim_id in material.related_claim_ids:
-            if claim_id in self.claims:
+            if self.claim_is_live(claim_id) and (self.gos is None or claim_id == self.gos.round_focus):
                 affected.append(claim_id)
         assignments = []
         for need in self.lead.needs.values():
@@ -1542,7 +1697,8 @@ class CFERPWorkflow:
 
     def _match_material_scope(self, material: MaterialRecord) -> MaterialRecord:
         """Use optional semantic matching to nominate, never judge, affected work."""
-        if self.semantic_assistant is None or material.related_need_ids or material.related_claim_ids:
+        if (self.semantic_assistant is None or self.gos is not None
+                or material.related_need_ids or material.related_claim_ids):
             return material
         expected_manifest = self.lead.manifest()
         candidates = []
@@ -1553,7 +1709,7 @@ class CFERPWorkflow:
                     [slot.description for slot in need.slots])})
         for claim in self.claims.values():
             branch = self.branches.get(claim.branch_id)
-            if branch and branch.state == BranchState.ACTIVE:
+            if branch and branch.state == BranchState.ACTIVE and self.claim_is_live(claim.claim_id):
                 candidates.append({"id": f"claim:{claim.claim_id}", "text": claim.text})
         if not candidates:
             return material
@@ -1612,6 +1768,15 @@ class CFERPWorkflow:
             assignment = self.assignments.get(work_id)
             if assignment is None:
                 continue
+            if assignment.role == Role.SPECIALIST and assignment.purpose == REVISIT_PURPOSE:
+                # A stale review is not reissued with its old annotations: its claims go
+                # back on the review list and get one fresh review once their work settles.
+                for target in assignment.target_ids:
+                    if self.claim_is_live(target):
+                        self.review_pending.setdefault(target, work_id)
+                self.lead.transition_work(work_id, JobState.SUPERSEDED, result_ref=item.result_ref,
+                                          reason="review replaced by a fresh one with current annotations")
+                continue
             if assignment.role == Role.EVIDENCE_WORKER:
                 if self._search_cap_reached_for(assignment.target_ids, searching):
                     held_need_ids.update(assignment.need_ids)  # reissued once a slot on its claim frees
@@ -1634,11 +1799,7 @@ class CFERPWorkflow:
             if need.state in {NeedState.RESOLVED, NeedState.RESOLVED_BY_MATERIAL, NeedState.SUPERSEDED, NeedState.REJECTED}:
                 continue
             known_targets = [target for target in need.target_ids if target in self.claims]
-            if known_targets and not any(
-                self.branches.get(self.claims[target].branch_id) is None
-                or self.branches[self.claims[target].branch_id].state == BranchState.ACTIVE
-                for target in known_targets
-            ):
+            if known_targets and not any(self.claim_is_live(target) for target in known_targets):
                 continue
             open_slots = tuple(slot.slot_id for slot in need.slots if slot.state in {SlotState.OPEN, SlotState.IN_PROCESS})
             if not open_slots or need.need_id in active_need_ids:
@@ -1670,7 +1831,77 @@ class CFERPWorkflow:
             )
             for target in need.target_ids:
                 searching[target] = searching.get(target, 0) + 1
+        if self.gos is not None:
+            self.gos.step()
+        else:
+            self._queue_reviews()
+            self._queue_explore_round()
         return tuple(self.assignments[aid] for aid in self.assignments.keys() - before)
+
+    def _queue_explore_round(self) -> None:
+        """When nothing is left to do and the case has room, ask for new explanations.
+
+        Quiet means no job queued, running, waiting on the Assessor or on an outside
+        reply, and no claim waiting for review. The Specialist sees which claims were
+        withdrawn or replaced and why, and which are still open."""
+        if (self.case_packet is None or self.explore_rounds >= self.max_explore_rounds
+                or self.review_pending or self.hypothesis_room() == 0):
+            return
+        if any(item.state in {JobState.QUEUED, JobState.RUNNING, JobState.AWAITING_ASSESSOR,
+                              JobState.NEEDS_REVISION, JobState.WAITING_EXTERNAL}
+               or (item.state == JobState.STALE and not self._was_reissued(wid))
+               for wid, item in self.lead.work.items()):
+            return
+        self.explore_rounds += 1
+        feedback = [{"claim_id": cid, "text": self.claims[cid].text, **{
+                        k: v for k, v in self.claim_standing.get(cid, {}).items() if k in {"state", "reason"}},
+                     "status": self.claim_statuses.get(cid, "unchecked")}
+                    for cid in self.claims if self.claims[cid].incident_status != "reported"]
+        reported = tuple(cid for cid, c in self.claims.items() if c.incident_status == "reported")
+        assignment = self._assignment(
+            role=Role.SPECIALIST, owner_id="lead-explore",
+            purpose=("propose new explanations for the reported incident; the explanations in "
+                     "lead_feedback were checked, and the withdrawn ones were set aside for the reason given"),
+            target_ids=reported, dependencies=tuple((*reported, *self._material_dependencies(()))),
+            context={"mode": "initial", "case_packet": self.case_packet, "explore_round": self.explore_rounds,
+                     "lead_feedback": feedback, "source_catalog": tuple(self.materials.values())},
+            priority_tier=3)
+        self._event(f"explore-round:{self.explore_rounds}", "explore_round_queued", {
+            "assignment_id": assignment.assignment_id, "room": self.hypothesis_room(),
+            "round": self.explore_rounds})
+
+    def _queue_reviews(self) -> None:
+        """One Specialist review per claim per evidence round.
+
+        A claim with new Assessor results is reviewed once none of its searches or checks
+        is queued, running or waiting to be reissued, with all its results together."""
+        busy: set[str] = set()
+        for wid, item in self.lead.work.items():
+            if item.role in {Role.EVIDENCE_WORKER, Role.ASSESSOR} and (
+                    item.state in {JobState.QUEUED, JobState.RUNNING, JobState.AWAITING_ASSESSOR,
+                                   JobState.NEEDS_REVISION}
+                    or (item.state == JobState.STALE and not self._was_reissued(wid))):
+                busy.update(item.target_ids)
+        for claim_id in tuple(self.review_pending):
+            if not self.claim_is_live(claim_id):
+                del self.review_pending[claim_id]
+                continue
+            if claim_id in busy:
+                continue
+            trigger = self.review_pending.pop(claim_id)
+            self._supersede_pending_revisits((claim_id,), trigger)
+            annotations = tuple(a for a in self.assessments.values() if a.claim_id == claim_id)
+            self._assignment(
+                role=Role.SPECIALIST, owner_id="lead-routed", purpose=REVISIT_PURPOSE,
+                target_ids=(claim_id,),
+                dependencies=tuple((claim_id, *self._material_dependencies(()),
+                                    *(f"assessment:{a.assessment_id}" for a in annotations))),
+                context={"mode": "revision", "assessor_annotations": annotations,
+                         "source_catalog": tuple(self.materials.values())}, priority_tier=2,
+            )
+
+    def _was_reissued(self, work_id: str) -> bool:
+        return any(a.context.get("reissued_from") == work_id for a in self.assignments.values())
 
     # Searches queued or running at once for any one claim. Further needs on that
     # claim wait their turn, so the job budget also reaches the Assessor.
@@ -2054,11 +2285,7 @@ class CFERPWorkflow:
     def _requeue_stale_assignment(self, assignment: Assignment) -> tuple[Assignment, ...]:
         """Retain a stale result, then issue a fresh assignment at current versions."""
         known_targets = [target for target in assignment.target_ids if target in self.claims]
-        if known_targets and not any(
-            self.branches.get(self.claims[target].branch_id) is None
-            or self.branches[self.claims[target].branch_id].state == BranchState.ACTIVE
-            for target in known_targets
-        ):
+        if known_targets and not any(self.claim_is_live(target) for target in known_targets):
             return ()
         if assignment.role == Role.ASSESSOR and assignment.context.get("task_kind") == "request_review":
             purpose = "re-review the request against the current case snapshot"
@@ -2147,6 +2374,31 @@ class CFERPWorkflow:
         return tuple(self.assignments[action.action_id] for action in selected)
 
     def start_assignment(self, assignment_id: str):
+        """Start a queued job at the current case versions.
+
+        A job that waited in the queue was built at an older snapshot. A Specialist or
+        Evidence Worker job is brought up to date as it starts, so it sees documents that
+        arrived while it waited; its targets and purpose do not change."""
+        assignment = self.assignments[assignment_id]
+        current = self.lead.manifest()
+        if assignment.manifest != current and assignment.role in {Role.SPECIALIST, Role.EVIDENCE_WORKER}:
+            context = dict(assignment.context)
+            if "source_catalog" in context or assignment.role == Role.EVIDENCE_WORKER:
+                context["source_catalog"] = tuple(self.materials.values())
+            if assignment.role == Role.EVIDENCE_WORKER:
+                context["material_catalog_snapshot"] = current
+                needs = [self.lead.needs[nid] for nid in assignment.need_ids if nid in self.lead.needs]
+                if len(needs) == 1 and "need" in context:
+                    context["need"] = needs[0]
+            if assignment.role == Role.SPECIALIST and context.get("mode") == "revision" \
+                    and "assessor_annotations" in context:
+                context["assessor_annotations"] = tuple(a for a in self.assessments.values()
+                                                        if a.claim_id in assignment.target_ids)
+            self.assignments[assignment_id] = replace(assignment, manifest=current, context=context)
+            self.lead.refresh_work_manifest(assignment_id, current)
+            self._event(f"assignment-refreshed:{assignment_id}:{current.board_version}", "assignment_refreshed",
+                        {"assignment_id": assignment_id, "from_board_version": assignment.manifest.board_version,
+                         "to_board_version": current.board_version})
         return self.lead.start_work(assignment_id)
 
     def fail_assignment(self, assignment_id: str, reason: str) -> None:
@@ -2162,6 +2414,21 @@ class CFERPWorkflow:
         self._event(f"assignment-failed:{assignment_id}", "assignment_failed", {
             "assignment_id": assignment_id, "role": assignment.role.value, "reason": reason})
         self._settle_source_worker(assignment.context.get("source_work_item_id"))
+        if self.gos is not None and assignment.context.get("mode", "").startswith("belief_"):
+            self.gos.failed(assignment, reason)
+        # A failed first Specialist job is sent once more: without it the case has no
+        # explanations to work on.
+        elif (assignment.role == Role.SPECIALIST and assignment.context.get("mode") == "initial"
+                and not assignment.context.get("resent_from")):
+            self._assignment(
+                role=Role.SPECIALIST, owner_id=assignment.owner_id, purpose=assignment.purpose,
+                target_ids=assignment.target_ids, dependencies=assignment.dependencies,
+                context={**deepcopy(assignment.context), "resent_from": assignment_id,
+                         "source_catalog": tuple(self.materials.values())},
+                budget=assignment.budget, priority_tier=4)
+            self._event(f"assignment-resent:{assignment_id}", "assignment_resent",
+                        {"assignment_id": assignment_id})
+        self._queue_available()
 
     def send_approved_request(self, request_id: str):
         """Lead authorizes an Assessor-passed request and hands it to Intake."""
@@ -2238,6 +2505,7 @@ class CFERPWorkflow:
             "claims": tuple(deepcopy(tuple(self.claims.values()))),
             "causal_links": tuple(deepcopy(tuple(self.causal_links.values()))),
             "assessments": tuple(deepcopy(tuple(self.assessments.values()))),
+            "claim_standing": deepcopy(self.claim_standing),
             "open_need_ids": pending_needs, "active_work_ids": active_work,
             "open_request_ids": pending_requests,
             "current_result_ref": self.current_result_ref,

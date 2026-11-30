@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,12 +27,16 @@ for path in (LEGACY_ROOT, V3_ROOT):
 
 from orchestration.custodian import Custodian, RequestView  # noqa: E402
 from orchestration.fixture_outward_responder import select_fixture_response  # noqa: E402
+from orchestration.model_recording import ON_MISS, ReplayMiss, load_exchanges  # noqa: E402
 from orchestration.v3_runtime import V3CaseRuntime  # noqa: E402
 from piris import IncomingItem  # noqa: E402
 from cferp.contracts import RequestDisposition  # noqa: E402
 
 
 DEFAULT_HOLDINGS = COMBINED_ROOT / "ground_truth" / "custodian_holdings.json"
+# Python randomises string hashing per process, which changes the iteration order
+# of sets of IDs and so the order of items in prompts. Runs use this fixed value.
+PYTHON_HASH_SEED = "0"
 
 
 def _read_item(row: dict[str, Any], case_dir: Path) -> dict[str, str]:
@@ -223,6 +228,9 @@ def _drive_fixed(runtime: V3CaseRuntime, custodian: Custodian, rows_by_id: dict[
             trace.append({"event": "job_budget_exhausted", "clock": clock})
             break
         due = custodian.next_due(clock, open_requests)
+        gos = getattr(getattr(runtime, "workflow", None), "gos", None)
+        if due is None and gos is not None and gos.release_stuck():
+            continue                              # no reply is coming: close the evidence round
         if due is None:
             break
         clock = max(clock + 1, due)               # nothing to do: time passes
@@ -246,17 +254,26 @@ def run(case_path: Path, output_path: Path, *, provider: str, model_name: str,
         num_ctx: int | None = None, answer_reserve: int = 0, reasoning_effort: str | None = None,
         call_timeout: float = 300,
         max_job_failures: int = 25, custodian_mode: str = "fixed",
-        holdings_path: Path = DEFAULT_HOLDINGS, chunk_jobs: int | None = None) -> dict[str, Any]:
+        holdings_path: Path = DEFAULT_HOLDINGS, chunk_jobs: int | None = None,
+        seed: int | None = 0, replay_path: Path | None = None, replay_miss: str = "stop",
+        retrieval: str = "read", max_hypotheses: int = 12, lead_loop: str = "v05",
+        belief_settings: dict[str, Any] | None = None) -> dict[str, Any]:
     case_path = case_path.resolve()
     case = json.loads(case_path.read_text(encoding="utf-8"))
+    replay = (load_exchanges(json.loads(replay_path.read_text(encoding="utf-8")))
+              if replay_path is not None else None)
     if provider == "ollama_native":
         runtime = V3CaseRuntime.from_ollama(str(case["case_id"]), model=model_name,
                                             base_url=base_url or "http://localhost:11434",
                                             num_ctx=num_ctx, answer_reserve_tokens=answer_reserve,
-                                            think=reasoning_effort, timeout=call_timeout)
+                                            think=reasoning_effort, timeout=call_timeout,
+                                            seed=seed, replay=replay, replay_miss=replay_miss,
+                                            retrieval_mode=retrieval, max_open_hypotheses=max_hypotheses,
+                                            lead_loop=lead_loop, belief_settings=belief_settings)
     else:
         runtime = V3CaseRuntime.from_openrouter(str(case["case_id"]), model=model_name,
-                                                base_url=base_url or "https://openrouter.ai/api/v1")
+                                                base_url=base_url or "https://openrouter.ai/api/v1",
+                                                replay=replay, replay_miss=replay_miss)
     runtime.bridge.max_job_failures = max_job_failures
     trace: list[dict[str, Any]] = []
     sent: set[str] = set()
@@ -346,6 +363,8 @@ def run(case_path: Path, output_path: Path, *, provider: str, model_name: str,
             else:
                 trace.append({"event": "round_budget_reached", "max_rounds": max_rounds})
             _dispatch_ready(runtime, sent, trace)
+    except ReplayMiss as exc:  # a BaseException, so role engines cannot absorb it
+        failure = {"type": type(exc).__name__, "message": str(exc)}
     except Exception as exc:  # preserve a snapshot for diagnosis
         failure = {"type": type(exc).__name__, "message": str(exc)}
 
@@ -369,9 +388,22 @@ def run(case_path: Path, output_path: Path, *, provider: str, model_name: str,
         "round_budget": max_rounds, "custodian": custodian_mode,
         "num_ctx": num_ctx, "answer_reserve_tokens": answer_reserve, "reasoning_effort": reasoning_effort,
         "call_timeout_seconds": call_timeout,
+        "retrieval": retrieval if provider == "ollama_native" else "search",
+        "seed": seed, "python_hash_seed": os.environ.get("PYTHONHASHSEED"),
+        "replay_of": str(replay_path) if replay_path is not None else None,
+        "replay_miss": replay_miss if replay_path is not None else None,
+        "replay_misses": len(runtime.model_client.misses),
         "max_job_failures": max_job_failures,
         "job_failures": list(runtime.bridge.job_failures),
         "specialist_prompt_omissions": list(runtime.bridge.prompt_omissions),
+        "assessor_overrides": list(runtime.bridge.assessor_overrides),
+        "specialist_revisions": list(runtime.bridge.specialist_revisions),
+        "specialist_reasks": list(runtime.bridge.specialist_reasks),
+        "max_open_hypotheses": runtime.workflow.max_open_hypotheses,
+        "lead_loop": runtime.workflow.lead_loop,
+        "belief": runtime.workflow.gos.report() if runtime.workflow.gos is not None else None,
+        "claim_standing": {cid: dict(row) for cid, row in runtime.workflow.claim_standing.items()},
+        "specialist_dropped_claims": list(runtime.bridge.specialist_dropped_claims),
         "run_status": _run_status(failure, runtime.bridge.job_failures),
         "failure": failure,
         "synthetic_fixture_notice": case.get("fixture_notice", ""),
@@ -381,7 +413,15 @@ def run(case_path: Path, output_path: Path, *, provider: str, model_name: str,
     return report
 
 
+def _fix_hash_seed() -> None:
+    """Restart under a fixed PYTHONHASHSEED unless the caller already set one."""
+    if os.environ.get("PYTHONHASHSEED") is None:
+        os.environ["PYTHONHASHSEED"] = PYTHON_HASH_SEED
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
 def main() -> None:
+    _fix_hash_seed()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", type=Path, default=V3_ROOT / "examples" / "r3_synthetic_case.json")
     parser.add_argument("--output", type=Path, default=Path("outputs/r3_closed_loop.json"))
@@ -407,6 +447,27 @@ def main() -> None:
     parser.add_argument("--holdings", type=Path, default=DEFAULT_HOLDINGS)
     parser.add_argument("--custodian-chunk", type=int, default=None,
                         help="role jobs to run between custodian steps (fixed custodian only)")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="sampling seed sent to Ollama (ollama_native); recorded in run_metadata")
+    parser.add_argument("--replay", type=Path, default=None,
+                        help="earlier run JSON whose recorded model_exchanges answer matching calls")
+    parser.add_argument("--replay-miss", choices=ON_MISS, default="stop",
+                        help="with --replay, when a call has no recorded reply: stop the run there "
+                             "(default), or ask the live model and continue")
+    parser.add_argument("--lead-loop", choices=("v05", "gos"), default="v05",
+                        help="v05: Specialist profiles and per-claim reviews; gos: the Graph-of-States loop "
+                             "(levels, one focus, drill-down and backtracking)")
+    parser.add_argument("--gos-gap", type=float, default=0.3,
+                        help="gos: confidence lead the focus needs over the runner-up to drill down")
+    parser.add_argument("--gos-min-support", type=int, default=2,
+                        help="gos: documents with a checked 'supports' the focus needs to drill down")
+    parser.add_argument("--gos-max-rounds", type=int, default=4,
+                        help="gos: evidence rounds before the Specialist must answer")
+    parser.add_argument("--max-hypotheses", type=int, default=12,
+                        help="open hypotheses the case may hold at once (the Lead's limit)")
+    parser.add_argument("--retrieval", choices=("read", "search"), default="read",
+                        help="Evidence Worker retrieval (ollama_native): read = the model reads every available "
+                             "passage (default); search = word-search shortlist, then model grading")
     args = parser.parse_args()
     if args.provider == "ollama_native" and args.model.startswith("nvidia/"):
         parser.error("--model must be an installed local Ollama tag with --provider ollama_native")
@@ -415,13 +476,25 @@ def main() -> None:
                  num_ctx=args.num_ctx, answer_reserve=args.answer_reserve,
                  reasoning_effort=args.reasoning_effort, call_timeout=args.call_timeout,
                  max_job_failures=args.max_job_failures,
-                 custodian_mode=args.custodian, holdings_path=args.holdings, chunk_jobs=args.custodian_chunk)
+                 custodian_mode=args.custodian, holdings_path=args.holdings, chunk_jobs=args.custodian_chunk,
+                 seed=args.seed, replay_path=args.replay, replay_miss=args.replay_miss,
+                 retrieval=args.retrieval, max_hypotheses=args.max_hypotheses, lead_loop=args.lead_loop,
+                 belief_settings={"gap": args.gos_gap, "min_support": args.gos_min_support,
+                                  "max_rounds": args.gos_max_rounds})
     print(json.dumps({"output": str(args.output), "case_id": report["case_id"],
                       "status": report["run_metadata"]["run_status"],
                       "board_version": report["manifest"]["board_version"],
                       "outward_events": len(report["closed_loop_simulation"]["outward_trace"]),
                       "responded_requests": report["closed_loop_simulation"]["responded_request_ids"],
                       "job_failures": len(report["run_metadata"]["job_failures"]),
+                      "replay_misses": report["run_metadata"]["replay_misses"],
+                      "assessor_overrides": len(report["run_metadata"]["assessor_overrides"]),
+                      "specialist_revisions": len(report["run_metadata"]["specialist_revisions"]),
+                      "specialist_reasks": len(report["run_metadata"]["specialist_reasks"]),
+                      "claims_closed": sum(row["state"] != "open"
+                                           for row in report["run_metadata"]["claim_standing"].values()),
+                      "prediction": (report["run_metadata"]["belief"] or {}).get("prediction"),
+                      "specialist_dropped_claims": len(report["run_metadata"]["specialist_dropped_claims"]),
                       "failure": report["run_metadata"]["failure"]}, indent=2))
     raise SystemExit(RUN_EXIT_CODES[report["run_metadata"]["run_status"]])
 

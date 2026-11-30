@@ -1,0 +1,165 @@
+diff --git a/main.py b/main.py
+index b38d764..140cca7 100644
+--- a/main.py
++++ b/main.py
+@@ -35,10 +35,12 @@ def main():
+     
+     if datasets == "DiagnosisArena":
+         symptoms, evidence_texts, groundtruths = Process_Diagnosis_Symptoms(cfg_domain, datasets)
+-        csv_save_path = "Correct-Path-Here"
++        csv_save_path = os.environ["GOS_OUT_CSV"]  # LOCAL PATCH
+         os.makedirs(os.path.dirname(csv_save_path), exist_ok=True)
+ 
+-        columns = ["prediction", "report", "answer"]
++        columns = ["case_id", "prediction", "report", "answer"]  # LOCAL PATCH: case_id added
++        case_ids = pd.read_csv(os.path.join("datasets", datasets, "test_set.csv"))["id"].astype(str).tolist()
++        wanted = set(os.environ["GOS_CASE_IDS"].split(","))  # LOCAL PATCH: run only these ids
+         if not os.path.exists(csv_save_path):
+             pd.DataFrame(columns=columns).to_csv(
+                 csv_save_path,
+@@ -46,7 +48,7 @@ def main():
+                 encoding="utf-8",
+                 quoting=csv.QUOTE_ALL,
+                 quotechar='"',
+-                escapechar='"',
++                # escapechar removed (LOCAL PATCH: rejected by Python 3.13's csv when equal to quotechar)
+                 sep=","
+             )
+ 
+@@ -62,7 +64,7 @@ def main():
+                 encoding="utf-8",
+                 quoting=csv.QUOTE_ALL,
+                 quotechar='"',
+-                escapechar='"',
++                # escapechar removed (LOCAL PATCH: rejected by Python 3.13's csv when equal to quotechar)
+                 sep=","
+             )
+ 
+@@ -71,6 +73,8 @@ def main():
+ 
+     """Handle case by case"""
+     for idx, symptom in symptoms:
++        if datasets == "DiagnosisArena" and case_ids[idx] not in wanted:  # LOCAL PATCH
++            continue
+         print(f"\n\n===============[RUN] Case {idx}  =================")
+ 
+         # 1. Define log path
+@@ -125,6 +129,7 @@ def main():
+             print(f"Report: {report}")
+ 
+             current_row = {
++                "case_id": case_ids[idx],  # LOCAL PATCH
+                 "prediction": answer.strip(),
+                 "report": report.strip(),
+                 "answer": groundtruth.strip()
+@@ -136,7 +141,7 @@ def main():
+                 encoding="utf-8",
+                 quoting=csv.QUOTE_ALL,
+                 quotechar='"',
+-                escapechar='"',
++                # escapechar removed (LOCAL PATCH: rejected by Python 3.13's csv when equal to quotechar)
+                 sep=",",
+                 mode="a",         
+                 header=False       
+@@ -159,7 +164,7 @@ def main():
+                 encoding="utf-8",
+                 quoting=csv.QUOTE_ALL,
+                 quotechar='"',
+-                escapechar='"',
++                # escapechar removed (LOCAL PATCH: rejected by Python 3.13's csv when equal to quotechar)
+                 sep=",",
+                 mode="a",
+                 header=False
+@@ -168,10 +173,12 @@ def main():
+ 
+         """Use HTML to show the change of causal graph"""
+         graph_list = central_agent.graphs
+-        html_path = f"/data/luoyu6/Convince/output/Micro/html/case{idx}.html"
++        html_path = os.path.join(os.path.dirname(os.environ["GOS_OUT_CSV"]), "html", f"case{case_ids[idx]}.html")  # LOCAL PATCH
+         generate_causal_graph_html(graph_list, html_path)
+ 
+     print_usage_summary()
++    from utils.public_function import JSON_REASKS  # LOCAL PATCH
++    print(f"[LOCAL PATCH] malformed JSON re-asks: {len(JSON_REASKS)}")
+         
+ 
+ if __name__ == "__main__":
+diff --git a/utils/public_function.py b/utils/public_function.py
+index 73da16c..10cb847 100644
+--- a/utils/public_function.py
++++ b/utils/public_function.py
+@@ -93,7 +93,34 @@ def get_usage_summary() -> None:
+ 
+ 
+ 
+-def llm_generate_response(
++JSON_RETRIES = int(os.environ.get("GOS_JSON_RETRIES", "2"))  # LOCAL PATCH
++JSON_REASKS = []  # LOCAL PATCH: (model, error) for each re-ask, reported at the end
++
++
++def llm_generate_response(*args, **kwargs) -> Any:
++    """LOCAL PATCH: a reply that starts as JSON but does not parse is asked for again,
++    up to JSON_RETRIES times (upstream crashes the whole run on one malformed reply).
++    Replies that are not JSON (the evidence retriever's plain text) are untouched."""
++    for attempt in range(JSON_RETRIES + 1):
++        out = _llm_generate_response(*args, **kwargs)
++        text = (out[0] if isinstance(out, tuple) else out).strip()
++        if not (text.startswith("{") or text.startswith("[") or text.lower().startswith("```json")):
++            return out
++        try:
++            # The reply must parse as a whole. Upstream's parser falls back to the first
++            # {...} or [...] that decodes, which can hand back an inner list of a broken
++            # object. A whole-reply list is fine (the expert plan is a list).
++            parsed = parse_json_response(text)
++            if isinstance(parsed, list) and not (text.startswith("[") or text.lower().startswith("```json")):
++                raise ValueError("reply did not parse as a whole")
++            return out
++        except (json.JSONDecodeError, ValueError) as exc:
++            JSON_REASKS.append(str(exc))
++            print(f"[LOCAL PATCH] malformed JSON reply, asking again ({attempt + 1}/{JSON_RETRIES}): {exc}")
++    return out
++
++
++def _llm_generate_response(
+     user_prompt: str,
+     model_path: str,  
+     temperature: float = 1.0,
+@@ -104,7 +131,10 @@ def llm_generate_response(
+     api_endpoint: str = "/v1/chat/completions",  
+ ) -> Any:
+ 
+-    api_key = "Your-API-Key"
++    # LOCAL PATCH: send every call to a local Ollama model (same model for all roles,
++    # including the evidence retriever, which upstream hard-codes to gpt-5.1).
++    model_path = os.environ.get("GOS_MODEL", model_path)
++    api_key = "ollama"
+     if not api_key:
+         raise ValueError("API key must not be empty")
+     if not model_path:
+@@ -119,7 +149,8 @@ def llm_generate_response(
+         "model": model_path,
+         "messages": messages,
+         "temperature": temperature,
+-        "stream": False  
++        "stream": False,
++        **({"reasoning_effort": os.environ["GOS_REASONING_EFFORT"]} if os.environ.get("GOS_REASONING_EFFORT") else {}),
+     })
+ 
+     headers = {
+@@ -129,7 +160,7 @@ def llm_generate_response(
+     }
+ 
+     try:
+-        conn = http.client.HTTPSConnection(api_base, timeout=300)   
++        conn = http.client.HTTPConnection("localhost", 11434, timeout=1800)  # LOCAL PATCH: Ollama
+         conn.request("POST", api_endpoint, payload, headers)
+ 
+         res = conn.getresponse()
+@@ -170,6 +201,7 @@ def llm_generate_response(
+         "response": generated_text
+     }
+ 
++    price = 0.0  # LOCAL PATCH: local model, no price
+     if model_path == "gpt-5.1":
+         price = 0.00875 * meta["prompt_tokens"] / 1000 + 0.07 * meta["completion_tokens"] / 1000
+     elif model_path == "gpt-3.5-turbo":

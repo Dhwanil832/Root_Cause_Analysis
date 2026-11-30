@@ -143,6 +143,29 @@ def passage_units(text: str) -> tuple[PassageUnit, ...]:
     return _UNIT_CACHE[key]
 
 
+READING_KINDS = frozenset({"sentence", "table_row", "detail"})
+
+
+def reading_units(text: str) -> tuple[PassageUnit, ...]:
+    """Passages a reader is shown: evidence passages plus header detail lines.
+
+    docstruct treats "Key: value" lines before the first section as document
+    details, which word search uses only as context. A short record can be made
+    of nothing else ("Serum potassium: 4.6 mEq/L"), so a reader sees them as
+    passages it may pick. Offsets are exact spans, as for ``passage_units``.
+    """
+    structure = docstruct.parse(text)
+    units = []
+    for passage in structure.passages:
+        if passage.kind not in READING_KINDS:
+            continue
+        units.append(PassageUnit(passage.start, passage.end, passage.text, frozenset(), frozenset(), {
+            "passage_kind": passage.kind, "document_title": structure.title,
+            "section": passage.section, "readable_text": passage.readable(),
+            "structure_version": structure.version}))
+    return tuple(units)
+
+
 class InMemoryRetriever:
     """Exact/lexical fallback over text and text-bearing document renditions."""
     version = "ewv3-inmemory-exact-lexical-4"

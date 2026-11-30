@@ -35,7 +35,7 @@ from .prompt_builder import SYSTEM_INSTRUCTIONS, build_proposal_request
 from .proposal import ProposalGenerator, ProposalRequest
 from .solver.interface import CandidateSolver, SearchLimits, SolverCandidate, SearchResult
 from .state_controller import PreparationStatus, prepare_run, record_run_result
-from .validation import ProposalValidationError, merge_graph, validate_proposal_batch
+from .validation import ProposalValidationError, merge_graph, revision_targets, validate_proposal_batch
 from .workflow import merge_information_needs, record_frontier_attempt
 
 
@@ -53,6 +53,19 @@ class SpecialistEngine:
         self.config = config or SpecialistConfig()
 
     def run(self, assignment: SpecialistAssignment) -> SpecialistResult:
+        """Run the assignment; a revisit's decisions about its target claims go on the result."""
+        self._revisions = ()
+        result = self._run(assignment)
+        if assignment.mode != "revision":
+            return result
+        decided = {r.proposition_id for r in self._revisions}
+        missing = sorted(revision_targets(assignment) - decided)
+        warnings = (f"no revision given for: {', '.join(missing)}",) if missing and self._proposed else ()
+        return replace(result, claim_revisions=self._revisions,
+                       validation_warnings=result.validation_warnings + warnings)
+
+    def _run(self, assignment: SpecialistAssignment) -> SpecialistResult:
+        self._proposed = False
         fingerprint_input = self._fingerprint_input(assignment)
         prepared = prepare_run(
             assignment_id=assignment.assignment_id,
@@ -78,26 +91,26 @@ class SpecialistEngine:
             "prompt_omissions": [],
         }
 
+        revisit = assignment.mode == "revision"
         primary_request = build_proposal_request(
             assignment, max_source_chars=self._source_budget(assignment),
             max_prompt_tokens=self.config.max_prompt_tokens,
         )
         self._run_usage["prompt_omissions"].extend(primary_request.omitted)
         try:
-            raw = self.proposer.propose(primary_request)
+            proposal = self._propose(assignment, primary_request, revisit)
+        except ProposalValidationError as exc:
+            return self._result(
+                assignment, prepared.input_fingerprint, "invalid_proposal",
+                diagnostics=(str(exc),), resource_usage=self._usage(),
+            )
         except Exception as exc:
             return self._result(
                 assignment, prepared.input_fingerprint, "generation_failed",
                 diagnostics=(f"proposal generator failed: {type(exc).__name__}: {exc}",),
                 resource_usage=self._usage(),
             )
-        try:
-            proposal = validate_proposal_batch(raw, assignment)
-        except ProposalValidationError as exc:
-            return self._result(
-                assignment, prepared.input_fingerprint, "invalid_proposal",
-                diagnostics=(str(exc),), resource_usage=self._usage(),
-            )
+        self._revisions, self._proposed = proposal.revisions, True
         graph = merge_graph(assignment.relevant_graph, proposal)
         target_ids = self._target_ids(assignment, prepared.focal_candidate_ids, graph)
         if not target_ids:
@@ -112,16 +125,6 @@ class SpecialistEngine:
         if unknown_targets:
             return self._result(assignment, prepared.input_fingerprint, "invalid_input",
                                 diagnostics=("unknown target propositions: " + ", ".join(sorted(unknown_targets)),),
-                                resource_usage=self._usage())
-        if len(graph.propositions) > self._limit(assignment, "max_propositions", self.config.max_propositions):
-            return self._result(assignment, prepared.input_fingerprint, "invalid_proposal",
-                                diagnostics=("proposal exceeds proposition budget",),
-                                rejected_fragments=proposal.rejected_fragments,
-                                resource_usage=self._usage())
-        if len(graph.rules) > self._limit(assignment, "max_rules", self.config.max_rules):
-            return self._result(assignment, prepared.input_fingerprint, "invalid_proposal",
-                                diagnostics=("proposal exceeds rule budget",),
-                                rejected_fragments=proposal.rejected_fragments,
                                 resource_usage=self._usage())
 
         limits = self._search_limits(assignment)
@@ -160,7 +163,8 @@ class SpecialistEngine:
             self._run_usage["prompt_omissions"].extend(expansion_request.omitted)
             try:
                 expansion_raw = self.proposer.propose(expansion_request)
-                expansion_batch = validate_proposal_batch(expansion_raw, updated_assignment)
+                expansion_batch = validate_proposal_batch(expansion_raw, updated_assignment, revisit=False)
+                self._check_size(assignment, expansion_batch, False, used=len(proposal.proposed_propositions))
                 self._validate_expansion_target(expansion_batch, frontier_id)
                 proposal = self._combine_batches(proposal, expansion_batch)
                 graph = merge_graph(graph, expansion_batch)
@@ -602,6 +606,59 @@ class SpecialistEngine:
                 )
         return tuple(result[key] for key in sorted(result))
 
+    def _propose(self, assignment, request, revisit):
+        """Ask for a proposal. A refused reply (bad shape, over a limit) is shown to the
+        model with the reason, up to max_output_retries times; the model writes the
+        corrected reply. A model failure is raised at once and not asked again."""
+        refused: list[str] = []
+        self._run_usage["refused_replies"] = refused
+        while True:
+            raw = self.proposer.propose(request)
+            try:
+                proposal = validate_proposal_batch(raw, assignment)
+                self._check_size(assignment, proposal, revisit)
+            except ProposalValidationError as exc:
+                refused.append(str(exc))
+                if len(refused) > self.config.max_output_retries:
+                    if len(refused) == 1:
+                        raise
+                    raise ProposalValidationError(
+                        f"{refused[-1]} (refused on {len(refused)} replies; earlier: "
+                        + "; ".join(refused[:-1]) + ")") from exc
+                request = replace(request, context={**request.context, "previous_response_rejected": {
+                    "reason": str(exc), "previous_reply": raw,
+                    "instruction": "Return one corrected JSON object that follows the task instructions "
+                                   "and stays within task.limits.",
+                }})
+                continue
+            self._run_usage["reply_accepted"] = True
+            return proposal
+
+    def _size_limits(self, assignment, revisit, used=0):
+        """New propositions and rules one reply may add. With a case limit, new propositions
+        also fit the case's room; on a revisit a narrowed claim replaces its target, so each
+        target frees one place."""
+        props_default = (self.config.max_new_propositions_revisit if revisit
+                         else self.config.max_new_propositions)
+        props = self._limit(assignment, "max_new_propositions", props_default)
+        room = assignment.hypothesis_room
+        if room is not None:
+            freed = len(revision_targets(assignment)) if revisit else 0
+            props = max(0, min(props, room + freed - used))
+        return {"max_new_propositions": props,
+                "max_new_rules": self._limit(assignment, "max_new_rules", self.config.max_new_rules)}
+
+    def _check_size(self, assignment, proposal, revisit, used=0):
+        limits = self._size_limits(assignment, revisit, used)
+        per = "revisit" if revisit else "proposal"
+        if assignment.hypothesis_room is not None:
+            per += f" (the case has room for {assignment.hypothesis_room} more hypotheses)"
+        for kind, items, key in (("propositions", proposal.proposed_propositions, "max_new_propositions"),
+                                 ("rules", proposal.proposed_rules, "max_new_rules")):
+            if len(items) > limits[key]:
+                raise ProposalValidationError(
+                    f"proposal adds {len(items)} {kind}; at most {limits[key]} per {per}")
+
     @staticmethod
     def _combine_batches(first, second):
         from .proposal import ProposalBatch
@@ -612,6 +669,7 @@ class SpecialistEngine:
             first.clarification_items + second.clarification_items,
             first.information_gaps + second.information_gaps,
             first.rejected_fragments + second.rejected_fragments,
+            first.revisions,  # the targeted expansion is not a revisit
         )
 
     @staticmethod
@@ -645,8 +703,8 @@ class SpecialistEngine:
     def _validate_budgets(self, assignment):
         hard_limits = {
             "max_source_chars": self.config.max_source_chars,
-            "max_propositions": self.config.max_propositions,
-            "max_rules": self.config.max_rules,
+            "max_new_propositions": self.config.max_new_propositions,
+            "max_new_rules": self.config.max_new_rules,
             "max_candidates": self.config.max_candidates,
             "max_depth": self.config.max_depth,
             "max_answer_sets": self.config.max_answer_sets,
@@ -696,6 +754,8 @@ class SpecialistEngine:
             "solver_models": usage["solver_models"],
             "solver_seconds": round(usage["solver_seconds"], 6),
             "prompt_omissions": list(usage.get("prompt_omissions", ())),
+            "refused_replies": list(usage.get("refused_replies", ())),
+            "reply_accepted": bool(usage.get("reply_accepted")),
         }
 
     def _search_tracked(self, graph, target_id, limits):

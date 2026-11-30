@@ -136,6 +136,8 @@ def sahs_assignment_from_cferp(assignment: Assignment, workflow: Any, *,
         assessor_annotations=specialist_annotations(context.get("assessor_annotations", ())),
         changed_ids=tuple(context.get("changed_ids", ())),
         budgets=dict(budgets or assignment.budget),
+        hypothesis_room=(workflow.hypothesis_room(assignment)
+                         if callable(getattr(workflow, "hypothesis_room", None)) else None),
     )
 
 
@@ -482,6 +484,12 @@ def sahs_result_to_cferp(result: Any, assignment: Assignment,
                                "origin_kind": "specialist_clarification"})
     payload = {"specialist_status": status, "claims": claims, "causal_links": links, "needs": needs,
                "clarifications": clarifications,
+               # The revisit's keep / narrow / withdraw / alternative decisions, for the Lead to book.
+               "claim_decisions": [{"proposition_id": _get(r, "proposition_id"), "action": _get(r, "action"),
+                                    "replacement_ids": tuple(_get(r, "replacement_ids", ()) or ()),
+                                    "annotation_ids": tuple(_get(r, "annotation_ids", ()) or ()),
+                                    "reason": _get(r, "reason", "")}
+                                   for r in (_get(result, "claim_revisions", ()) or ())],
                "candidate_memberships": [{"candidate_id": _get(candidate, "candidate_id"),
                    "proposition_ids": tuple(_get(candidate, "proposition_ids", ()) or ()),
                    # A rule split into per-source links is a member through every link.

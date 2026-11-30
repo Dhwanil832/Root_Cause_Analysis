@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from .contracts import EvidenceAssignment
-from .prompts import GRADE_SYSTEM, QUERY_SYSTEM, REFINE_QUERY_SYSTEM, REQUEST_SYSTEM
+from .prompts import GRADE_SYSTEM, QUERY_SYSTEM, READ_SYSTEM, REFINE_QUERY_SYSTEM, REQUEST_SYSTEM
 
 
 class ArchiveEvidencePlanner:
@@ -94,6 +94,12 @@ class ArchiveEvidencePlanner:
         """One call per slot: the question and its candidate passages with their reading context."""
         payload = {"assignment_id": assignment.assignment_id, "slots": list(slot_rows)}
         return self._ask("ewv3_grade_candidates", GRADE_SYSTEM, payload)
+
+    def read_passages(self, assignment: EvidenceAssignment, documents: list[dict[str, Any]],
+                      questions: list[dict[str, Any]]) -> dict[str, Any]:
+        """One call: numbered passages of the available documents and the assignment's questions."""
+        payload = {"assignment_id": assignment.assignment_id, "questions": questions, "documents": documents}
+        return self._ask("ewv3_read_passages", READ_SYSTEM, payload)
 
     def _ask(self, task: str, system: str, payload: dict[str, Any]) -> dict[str, Any]:
         before = len(getattr(self.model, "calls", ()))

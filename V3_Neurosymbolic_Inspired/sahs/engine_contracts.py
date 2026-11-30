@@ -95,6 +95,8 @@ class SpecialistAssignment:
     explicitly_targeted_candidate_ids: tuple[str, ...] = ()
     vetted_domain_rules: tuple[CausalRuleCandidate, ...] = ()
     budgets: dict[str, Any] = field(default_factory=dict)
+    # New open hypotheses the case can still take (the Lead's count); None: no case limit.
+    hypothesis_room: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +149,21 @@ class RejectedFragment:
 
 
 @dataclass(frozen=True, slots=True)
+class ClaimRevision:
+    """What a revisit decided about one target claim, given the Assessor's results.
+
+    action is keep, narrow, withdraw or alternative. narrow and alternative name the
+    new propositions of the same proposal in replacement_ids. The model makes the
+    choice; validation only checks that the IDs exist.
+    """
+    proposition_id: str
+    action: str
+    replacement_ids: tuple[str, ...]
+    annotation_ids: tuple[str, ...]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class SpecialistResult:
     schema_version: str
     assignment_id: str
@@ -170,3 +187,4 @@ class SpecialistResult:
     prior_result_reference: Optional[str] = None
     prior_assignment_id: Optional[str] = None
     updated_history: Optional[SpecialistHistory] = None
+    claim_revisions: tuple[ClaimRevision, ...] = ()
