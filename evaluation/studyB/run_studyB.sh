@@ -26,7 +26,7 @@ EXPOSED="428 395 529 180 217 381 537 741 778 848 866 879"
 export RCA_EVAL_SRC="$ROOT/$SRC" RCA_EVAL_STUDY="$ROOT/$STUDY" RCA_EVAL_SEALED="$ROOT/${STUDY}-sealed"
 
 say() { printf '\n== %s\n' "$*"; }
-die() { printf '\nSTOPPED: %s\n' "$*" >&2; exit 1; }
+die() { printf '\nSTOPPED: %s\n' "$*"; exit 1; }
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 say "1/8 checks"
