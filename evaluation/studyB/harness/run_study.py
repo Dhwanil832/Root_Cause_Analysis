@@ -30,13 +30,15 @@ ARMS = ["B0", "B1", "B2", "B3", "P"]
 WALL = {"B0": 600, "B1": 600, "B2": 1200, "B3": 1200, "P": 1200}
 SRC = Path(os.environ.get("RCA_EVAL_SRC", C.PROJECT / "rca_gos_eval" / "studyB-source")).resolve()
 GOS_REPO, GOS_PY = SRC / "gos_repo_patched", str(SRC / "gos_venv" / "bin" / "python")
-P_MODEL = "gpt-oss-32k"   # Ollama alias of gpt-oss:20b with num_ctx 32768 (the OpenAI-style endpoint ignores per-call context)
-P_ENV = {"GOS_MODEL": P_MODEL, "GOS_REASONING_EFFORT": C.REASONING_EFFORT}
+# Ollama alias of the backbone with num_ctx 32768 (the OpenAI-style endpoint ignores a per-call context)
+P_MODEL = os.environ.get("RCA_P_MODEL", "gpt-oss-32k")
+P_ENV = {"GOS_MODEL": P_MODEL, **({"GOS_REASONING_EFFORT": C.REASONING_EFFORT} if C.REASONING_EFFORT else {})}
 SEALED = Path(os.environ.get("RCA_EVAL_SEALED", C.PROJECT / "rca_gos_eval" / "studyB-sealed")).resolve()
 
 PLAN_SEED = 20261128
 B3_FLAGS = ["--provider", "ollama_native", "--model", C.MODEL, "--num-ctx", str(C.NUM_CTX),
-            "--answer-reserve", str(C.ANSWER_RESERVE), "--reasoning-effort", C.REASONING_EFFORT,
+            "--answer-reserve", str(C.ANSWER_RESERVE),
+            *(["--reasoning-effort", C.REASONING_EFFORT] if C.REASONING_EFFORT else []),
             "--max-jobs", "256", "--max-rounds", "12", "--max-job-failures", "25", "--custodian", "fixed",
             "--lead-loop", "gos", "--gos-gap", "0.3", "--gos-min-support", "2", "--gos-max-rounds", "4",
             "--max-hypotheses", "12", "--seed", str(C.SEED)]
@@ -111,7 +113,10 @@ def _ledger(study: Path, row: dict) -> None:
 
 
 def _unload_except(keep: str) -> None:
-    """gpt-oss:20b and its 32k alias are separate Ollama entries; never keep both loaded (24 GB laptop)."""
+    """The backbone and its 32k alias are separate Ollama entries; on a small machine never keep both
+    loaded. Off with RCA_UNLOAD=0 (a large server running several studies at once)."""
+    if os.environ.get("RCA_UNLOAD", "1") == "0":
+        return
     out = subprocess.run(["ollama", "ps"], capture_output=True, text=True).stdout.splitlines()[1:]
     for line in out:
         name = line.split()[0] if line.split() else ""

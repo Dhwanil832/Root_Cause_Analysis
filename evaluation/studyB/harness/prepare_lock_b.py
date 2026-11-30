@@ -42,7 +42,7 @@ def main() -> None:
     gates = {
         "frozen_source": {"state": "READY" if not git["dirty_tracked_files"] else "BLOCKED", **git, "unit_tests": summary},
         "model": {"state": "READY" if C.ollama_digest() and alias else "BLOCKED", "B0-B3": [C.MODEL, C.ollama_digest()],
-                  "P": [R.P_MODEL, alias, "alias of gpt-oss:20b weights with num_ctx 32768"]},
+                  "P": [R.P_MODEL, alias, f"alias of {C.MODEL} weights with num_ctx 32768"]},
         "fixtures": {"state": "READY" if not mismatched else "BLOCKED", "cases": len(inv), "holdings_mismatch": mismatched,
                      "unseen": sum(r["stratum"] == "unseen" for r in inv), "exposed": sum(r["stratum"] == "exposed" for r in inv)},
         "splitter": {"state": "READY", "lock": "evaluation/studyB/splitter/splitter_lock.json",
@@ -73,7 +73,10 @@ def main() -> None:
                               "cases (owner decision 2026-11-30), instead of keeping the 12 hand-built fixtures "
                               "(v2.0 §12.2). Removes the hand-built/automated stratum confound; exposure labels kept.",
                               "Executed on a server rebuilt from the public repository and the pinned upstream "
-                              "dataset; replaces the aborted laptop attempt studyB-20261130 (6 of 690 runs)."],
+                              "dataset; replaces the aborted laptop attempt studyB-20261130 (6 of 690 runs)."]
+                             + ([f"Backbone {C.MODEL} (owner decision 2026-11-30, declared before any outcome of this "
+                                 "cohort): a second, separately locked Study B; never pooled with the gpt-oss:20b cohort."]
+                                if C.MODEL != "gpt-oss:20b" else []),
         "frozen_rca": {"repository": "Dhwanil832/Root_Cause_Analysis", "branch": "evaluations", "commit": git["commit"]},
         "environment": f"ENV-HYBRID-{git['commit'][:7]}",
         "cohort": {"rows": len(inv), "source_csv_sha256": splitter_lock["csv_sha256"],
@@ -86,7 +89,8 @@ def main() -> None:
         "b3_flags": man["b3_flags"], "backbone_B0_B3": man["backbone"],
         "comparator_P_disclosures": [
             "uses its own published settings: temperature 0.8 for agents, 0 for its retriever; no seed is sent",
-            "model gpt-oss-32k (same weights as gpt-oss:20b; num_ctx 32768 via Modelfile); reasoning_effort low",
+            f"model {R.P_MODEL} (same weights as {C.MODEL}; num_ctx 32768 via Modelfile); reasoning_effort "
+            f"{C.REASONING_EFFORT or 'not sent (model default)'}",
             "no answer reserve; its own retrieval (an LLM retriever over the full Diagnostic Tests text), not the custodian",
             "patch: local Ollama for every call, case-id selection, Python 3.13 CSV fix, JSON re-ask (max 2)",
             "the reference column it writes after the run is moved to a sealed store; the run package keeps a redacted copy",

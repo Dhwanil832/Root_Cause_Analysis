@@ -27,10 +27,11 @@ for _p in (LEGACY_ROOT, V3_ROOT):
     sys.path.insert(0, str(_p))
 
 # Locked backbone settings, shared by every arm (B3 receives them as CLI flags).
-MODEL = "gpt-oss:20b"
+MODEL = os.environ.get("RCA_MODEL", "gpt-oss:20b")
 NUM_CTX = 32768
 ANSWER_RESERVE = 6000
-REASONING_EFFORT = "low"
+# gpt-oss takes "low"/"medium"/"high"; other families: RCA_THINK=none sends no think field (model default).
+REASONING_EFFORT = None if os.environ.get("RCA_THINK", "low").lower() in {"", "none"} else os.environ.get("RCA_THINK", "low")
 SEED = 0
 TEMPERATURE = 0.0
 CALL_TIMEOUT = 300

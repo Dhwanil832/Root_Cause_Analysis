@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Study B (RCA-GOS-EXP-01 v2.0, server edition): set up, lock and run all 690 trials.
 #
-#   APPROVE_LOCK=yes bash evaluation/studyB/run_studyB.sh
+#   APPROVE_LOCK=yes bash evaluation/studyB/run_studyB.sh                                  # gpt-oss:20b
+#   MODEL=qwen3.8:27b THINK=none APPROVE_LOCK=yes bash evaluation/studyB/run_studyB.sh       # another backbone
+#
+# Before locking a new backbone, test it on two development cases (all 5 arms, no lock):
+#   MODEL=qwen3.8:27b THINK=none SMOKE=1 bash evaluation/studyB/run_studyB.sh
 #
 # Safe to rerun: every step is skipped when already done, and the runs resume from the
 # next unattempted one. The long run is started with nohup, so it survives logging out.
 # Options (environment):
-#   STUDY=rca_gos_eval/studyB-server   output folder (local only; never committed)
+#   MODEL=gpt-oss:20b                  backbone for every arm; THINK=low (gpt-oss) or none (other families)
+#   STUDY=rca_gos_eval/studyB-<model>  output folder (local only; never committed)
 #   MAX_RUNS=0                         stop after N new runs (e.g. 5 for a smoke test)
 #   SETUP_ONLY=1                       stop after the lock is written
 #   FOREGROUND=1                       run in this terminal instead of nohup
@@ -16,7 +21,12 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 PKG="evaluation/studyB"
 SRC="${RCA_EVAL_SRC:-rca_gos_eval/studyB-source}"
-STUDY="${STUDY:-rca_gos_eval/studyB-server}"
+MODEL="${MODEL:-gpt-oss:20b}"
+THINK="${THINK:-low}"
+SLUG="$(echo "$MODEL" | tr ':/' '--')"
+STUDY="${STUDY:-rca_gos_eval/studyB-$SLUG}"
+[ "${SMOKE:-0}" = "1" ] && STUDY="${STUDY}-smoke"
+P_ALIAS="${SLUG}-32k"
 MAX_RUNS="${MAX_RUNS:-0}"
 GOS_URL="https://github.com/gaorch85/Graph-of-States"
 GOS_COMMIT="0f28c2e11b55f3dccf8e249b63286bd83b8edd35"
@@ -24,6 +34,7 @@ CSV_SHA="f8c187eefbc75976820fed7df0a0b0201c3f4446a3a0bc8936767eeeeaf6f24f"
 PATCH_SHA="709e69b251a9e99f86d8e7b3ae4d415a32784dd43b1eae0255e11fc0441fcb7c"
 EXPOSED="428 395 529 180 217 381 537 741 778 848 866 879"
 export RCA_EVAL_SRC="$ROOT/$SRC" RCA_EVAL_STUDY="$ROOT/$STUDY" RCA_EVAL_SEALED="$ROOT/${STUDY}-sealed"
+export RCA_MODEL="$MODEL" RCA_THINK="$THINK" RCA_P_MODEL="$P_ALIAS" RCA_UNLOAD="${RCA_UNLOAD:-0}"
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf '\nSTOPPED: %s\n' "$*"; exit 1; }
@@ -37,11 +48,13 @@ python3 --version
 df -h . | tail -1
 
 say "2/8 model"
-ollama list | awk '{print $1}' | grep -qx "gpt-oss:20b" || ollama pull gpt-oss:20b
-ollama list | awk '{print $1}' | grep -qx "gpt-oss-32k:latest" || ollama create gpt-oss-32k -f comparisons/gos_head_to_head/gpt-oss-32k.Modelfile
-ollama list | grep -E "^gpt-oss" || true
-[ "$(ollama list | awk '$1=="gpt-oss:20b"{print $2}')" = "17052f91a42e" ] \
-  || echo "NOTE: gpt-oss:20b digest differs from the laptop's 17052f91a42e; recorded in the lock"
+ollama list | awk '{print $1}' | grep -qx "$MODEL" || ollama pull "$MODEL"
+if ! ollama list | awk '{print $1}' | grep -qx "$P_ALIAS:latest"; then
+  mkdir -p "$SRC"; printf 'FROM %s\nPARAMETER num_ctx 32768\n' "$MODEL" > "$SRC/$P_ALIAS.Modelfile"
+  ollama create "$P_ALIAS" -f "$SRC/$P_ALIAS.Modelfile"
+fi
+echo "backbone $MODEL (think: $THINK); paper-code alias $P_ALIAS; study folder $STUDY"
+ollama list | awk -v m="$MODEL" -v a="$P_ALIAS:latest" '$1==m || $1==a' 
 
 say "3/8 python environments"
 [ -x .venv/bin/python ] || python3 -m venv .venv
@@ -80,6 +93,18 @@ bad = [n for n, d in lock["fixtures"].items() if n.startswith("DA-") and h(fx / 
 assert not bad, f"{len(bad)} fixtures differ from the approved lock, e.g. {bad[:3]}"
 print(f"fixtures verified: {sum(n.startswith('DA-') for n in lock['fixtures'])} files match the approved lock")
 PY
+
+if [ "${SMOKE:-0}" = "1" ]; then
+  say "SMOKE: all 5 arms on development cases DA-529 and DA-180 (no lock; not part of any study)"
+  mkdir -p "$STUDY/fixtures"
+  cp "$SRC"/fixtures_v1/DA-529_*.json "$SRC"/fixtures_v1/DA-180_*.json "$STUDY/fixtures/"
+  .venv/bin/python "$PKG/harness/run_study.py" manifest --study "$STUDY" --fixtures "$STUDY/fixtures" --cases DA-529,DA-180
+  [ -f "$STUDY/run_plan.csv" ] || .venv/bin/python "$PKG/harness/run_study.py" plan --study "$STUDY" --fixtures "$STUDY/fixtures" --cases DA-529,DA-180
+  .venv/bin/python "$PKG/harness/run_study.py" run --study "$STUDY" --fixtures "$STUDY/fixtures" 2>&1 | tee -a "$STUDY/execution_log.txt"
+  .venv/bin/python "$PKG/harness/finalize.py" "$STUDY" | head -5
+  echo; echo "smoke summary (status, stop):"; cut -d, -f2,7,9,10 "$STUDY/attempts.csv"
+  exit 0
+fi
 
 say "6/8 study folder, manifest, plan, preflight and lock"
 if [ ! -f "$STUDY/protocol_lock.json" ]; then
