@@ -211,6 +211,16 @@ def run(study: Path, fixtures: Path, evaluation_id: str, max_runs: int = 0) -> N
     for row in rows:
         if row["run_id"] in done:
             continue
+        if (study / "runs" / row["run_id"]).exists():
+            # Started earlier but the runner itself stopped before recording it (crash, kill,
+            # reboot). Protocol: never rerun it silently; record the interrupted attempt and go on.
+            note = {"order": row["order"], "run_id": row["run_id"], "case_id": row["case_id"], "arm": row["arm"],
+                    "repeat_index": row["repeat_index"], "attempt": 1, "status": "interrupted_runner_stopped",
+                    "exit_code": "", "operational_stop": "manual_or_infrastructure_interruption",
+                    "elapsed_s": "", "started": "", "ended": C.utc_now()}
+            _ledger(study, note)
+            print(f"[{C.utc_now()}] {row['run_id']}: found without a result; recorded as interrupted", flush=True)
+            continue
         if max_runs and started >= max_runs:
             print(f"stopping after {max_runs} runs (--max-runs); rerun to continue", flush=True)
             return
