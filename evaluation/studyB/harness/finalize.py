@@ -28,7 +28,7 @@ def main(study: Path) -> None:
     for row in plan:
         rd = study / "runs" / row["run_id"]
         missing = [f for f in REQUIRED if not (rd / f).exists()]
-        native = list((rd / "native").glob("*.json")) if (rd / "native").exists() else []
+        native = [f for f in (rd / "native").rglob("*") if f.is_file()] if (rd / "native").exists() else []
         issues = []
         if missing:
             issues.append(f"missing files: {missing}")
