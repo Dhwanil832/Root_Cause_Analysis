@@ -447,6 +447,23 @@ class Reports(unittest.TestCase):
         self.assertEqual(a, b); self.assertEqual((sum(r["stratum"] == "unseen" for r in a), sum(r["stratum"] == "exposed" for r in a)), (20, 4))
 
 
+class Review(unittest.TestCase):
+    def test_kappa_and_items_blinded(self):
+        self.assertAlmostEqual(reports.weighted_kappa([(0, 0), (1, 1), (2, 2), (2, 2)]), 1.0)
+        self.assertIsNone(reports.weighted_kappa([(1, 1), (1, 1)]))            # no variation: undefined, not 1
+        k = reports.weighted_kappa([(0, 0), (1, 1), (2, 2), (0, 2), (2, 0)])
+        self.assertTrue(-1 <= k < 1)
+        rows = {"E1": [{"run_id": f"c{i}__B3", "case_id": f"c{i}", "arm": "B3", "endpoint_class": "assessable", "answer": f"a{i}", "report": "r"} for i in range(4)]
+                + [{"run_id": "c0__P", "case_id": "c0", "arm": "P", "endpoint_class": "no_assessable_prediction", "answer": None, "report": None}]}
+        items = reports.review_items(rows, {f"c{i}": f"ref{i}" for i in range(4)}, {"c0", "c1", "c2"})
+        its, key = items["E1"]
+        self.assertEqual(len(its), 3)                                          # sample only, assessable only
+        blob = json.dumps(its)
+        for leak in ("B3", "B0", "E1", "native", "judge"):
+            self.assertNotIn(leak, blob)                                       # no arm/backbone/eval/judge info in reviewer file
+        self.assertEqual(its, reports.review_items(rows, {f"c{i}": f"ref{i}" for i in range(4)}, {"c0", "c1", "c2"})["E1"][0])   # deterministic
+
+
 class WireFormat(unittest.TestCase):
     def test_strip_like_upstream(self):
         s, u = contract.message_texts(" A ", " B ", " C ")

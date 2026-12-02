@@ -174,3 +174,39 @@ def side_by_side(results: list):
         L.append("")
     L.append("Limitations: different backbone builds/runtimes, a comparator schema-compatibility limitation on the supplemental backbone, same 138 cases (not independent), judge-only provisional scoring.")
     return "\n".join(L) + "\n"
+
+
+def weighted_kappa(pairs, k=3):
+    """Linear-weighted Cohen's kappa for ordinal labels 0..k-1. pairs: [(a, b)]. Returns None if undefined (no variation)."""
+    n = len(pairs)
+    if n == 0:
+        return None
+    obs = [[0] * k for _ in range(k)]
+    for a, b in pairs:
+        obs[a][b] += 1
+    ra = [sum(obs[i]) for i in range(k)]
+    cb = [sum(obs[i][j] for i in range(k)) for j in range(k)]
+    w = lambda i, j: abs(i - j) / (k - 1)
+    d_obs = sum(w(i, j) * obs[i][j] for i in range(k) for j in range(k)) / n
+    d_exp = sum(w(i, j) * ra[i] * cb[j] for i in range(k) for j in range(k)) / (n * n)
+    return None if d_exp == 0 else 1 - d_obs / d_exp
+
+
+def review_items(rows_by_eval, references, sample_ids, seed=20261128):
+    """Blinded nonclinical review items. rows_by_eval: {evaluation_id: extraction rows}. One reviewer file per evaluation id;
+    shows exactly what the judge sees (prediction + ', ' + report, and the reference). No arm, backbone, status or judge label."""
+    from . import contract
+    out = {}
+    for ev, rows in rows_by_eval.items():
+        items, key = [], {}
+        elig = sorted((r for r in rows if r["case_id"] in sample_ids and r["endpoint_class"] == "assessable"), key=lambda r: r["run_id"])
+        order = list(range(len(elig)))
+        random.Random(f"{seed}:{ev}:review").shuffle(order)
+        for n, i in enumerate(order, 1):
+            r = elig[i]
+            iid = f"R{n:03d}"
+            items.append({"item_id": iid, "student_answer": contract.student_text(r["answer"], r["report"]), "reference_diagnosis": references[r["case_id"]],
+                          "reviewer_label_0_1_2": "", "ambiguous_Y_N": "", "note": ""})
+            key[iid] = {"run_id": r["run_id"], "case_id": r["case_id"], "arm": r["arm"]}
+        out[ev] = (items, key)
+    return out

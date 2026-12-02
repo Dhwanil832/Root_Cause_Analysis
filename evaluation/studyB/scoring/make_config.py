@@ -7,6 +7,8 @@ ap.add_argument("--repo", required=True); ap.add_argument("--out", required=True
 ap.add_argument("--judge-model", default="gemma4:31b-it-bf16"); ap.add_argument("--digest-prefix", default="df1661a2a6aa")
 ap.add_argument("--input-policy", default="prediction_plus_report", choices=["prediction_plus_report", "prediction_only"])
 ap.add_argument("--workers", type=int, default=1)
+ap.add_argument("--base-url", default="http://localhost:11434")
+ap.add_argument("--server-record", default=None)
 ap.add_argument("--parser", default="strict_v1", choices=["strict_v1", "format_tolerant_v2"])
 a = ap.parse_args()
 R = Path(a.repo).resolve(); ex = json.load(open(Path(__file__).with_name("config.example.json")))
@@ -19,7 +21,8 @@ ex.update(repo_root=str(R), scoring_root=str(R / "rca_gos_scoring"), source_csv=
           upstream_judge_py=str(R / "rca_gos_eval/studyB-source/gos_repo_patched/evaluate_Medical.py"),
           upstream_clone_dir=str(R / "rca_gos_eval/studyB-source/gos_repo_patched"),
           anchors_path=str(R / "rca_gos_scoring/calibration/anchors_v2_pool.json"))
-ex["judge"].update(model=a.judge_model, model_digest=hit[0]["digest"], input_policy=a.input_policy, workers=a.workers, parser=a.parser)
+ex["judge"].update(model=a.judge_model, model_digest=hit[0]["digest"], input_policy=a.input_policy, workers=a.workers, parser=a.parser, base_url=a.base_url)
+if a.server_record: ex["judge"]["server_record"] = str(Path(a.server_record).resolve())
 for e in ex["executions"]: e["study_dir"] = str(R / "rca_gos_eval" / e["evaluation_id"])
 Path(a.out).parent.mkdir(parents=True, exist_ok=True); Path(a.out).write_text(json.dumps(ex, indent=1))
 print("config written", a.out, "judge digest", hit[0]["digest"], "input_policy", a.input_policy)

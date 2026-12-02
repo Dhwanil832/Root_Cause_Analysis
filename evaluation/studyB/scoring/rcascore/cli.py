@@ -65,6 +65,23 @@ def tracked_data_check(cfg):
     return [l for l in out.stdout.splitlines() if l]
 
 
+def verify_server_record(cfg):
+    """Fail-closed check that the judge endpoint is the recorded dedicated instance started with the locked parallelism."""
+    rp = cfg["judge"].get("server_record")
+    if not rp:
+        return True, "no dedicated server record configured (server config not verified)"
+    r = load_json(rp)
+    pid = r["pid"]
+    if not Path(f"/proc/{pid}").exists():
+        return False, f"recorded judge server pid {pid} is not running"
+    cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    env = dict(l.split("=", 1) for l in Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0") if "=" in l)
+    port = cfg["judge"]["base_url"].rsplit(":", 1)[-1].strip("/")
+    ok = ("serve" in cmd and env.get("OLLAMA_NUM_PARALLEL") == str(cfg["judge"]["workers"]) and env.get("OLLAMA_HOST", "").endswith(":" + port)
+          and env.get("CUDA_VISIBLE_DEVICES") == r["env"].get("CUDA_VISIBLE_DEVICES"))
+    return ok, f"pid {pid} NUM_PARALLEL={env.get('OLLAMA_NUM_PARALLEL')} HOST={env.get('OLLAMA_HOST')} GPUS={env.get('CUDA_VISIBLE_DEVICES')} (config workers={cfg['judge']['workers']})"
+
+
 def require_lock(cfg, ex):
     lp = eval_root(cfg, ex) / "evaluation_lock.json"
     if not lp.exists():
@@ -117,6 +134,8 @@ def cmd_preflight(cfg, a):
         chk("judge model served with the locked full digest", True, m["name"])
     except SystemExit as e:
         chk("judge model served with the locked full digest", False, str(e))
+    ok2, detail = verify_server_record(cfg)
+    chk("judge server matches its start record and the configured workers", ok2, detail)
     tr = tracked_data_check(cfg)
     chk("no tracked files under rca_gos_eval/ or rca_gos_scoring/", not tr, f"{len(tr)} tracked")
     for ex in cfg["executions"]:
@@ -178,6 +197,103 @@ def cmd_reparse_calibration(cfg, a):
     return 0
 
 
+def _baseline_labels(root):
+    """Labels of the sequential calibration run, re-parsed with the configured parser (read-only)."""
+    import sqlite3
+    db = sqlite3.connect(f"file:{root / 'journal.sqlite'}?mode=ro", uri=True)
+    out = {}
+    for sid, raw in db.execute("select slot_id, raw_path from slots where raw_path is not null"):
+        env = json.loads((root / raw).read_bytes())
+        out[sid] = contract.parse_reply((env.get("message") or {}).get("content", ""))[0]
+    return out
+
+
+def cmd_concurrency_run(cfg, a):
+    """NON-STUDY anchors only. Runs the 150 calibration slots with N workers against a dedicated Ollama instance."""
+    import sqlite3, statistics
+    croot = Path(cfg["scoring_root"]) / "calibration" / VERSION
+    anchors = load_json(croot / "anchors_selected.json")["anchors"]
+    c2 = dict(cfg["judge"], base_url=a.base_url, workers=a.workers)
+    J.check_model(c2)
+    root = Path(cfg["scoring_root"]) / "concurrency" / f"w{a.workers}"
+    jr = Journal(root)
+    slots = CAL.build(anchors, c2, root)
+    jr.load_schedule(slots)
+    jr.reconcile()
+    t0 = time.monotonic()
+    J.run_slots(jr, c2, root / "inputs", 150, workers=a.workers, log=lambda m: None)
+    wall = time.monotonic() - t0
+    cols, rows = jr.export_rows()
+    jr.close()
+    base = _baseline_labels(croot)
+    idx = {c: i for i, c in enumerate(cols)}
+    import datetime as D
+    t = lambda x: D.datetime.fromisoformat(x.replace("Z", "+00:00"))
+    durs = sorted((t(r[idx["ended"]]) - t(r[idx["started"]])).total_seconds() for r in rows if r[idx["started"]] and r[idx["ended"]])
+    same = sum(1 for r in rows if r[idx["state"]] == "completed_valid" and base.get(r[idx["slot_id"]]) == r[idx["label"]])
+    labs = {}
+    for r in rows:
+        labs.setdefault(r[idx["opaque_id"]], {})[r[idx["call_index"]]] = r[idx["label"]] if r[idx["state"]] == "completed_valid" else None
+    rep = CAL.report(anchors, labs)
+    out = {"workers": a.workers, "base_url": a.base_url, "slots": len(rows), "wall_s": round(wall, 1), "throughput_calls_per_s": round(len(rows) / wall, 4),
+           "states": dict(__import__("collections").Counter(r[idx["state"]] for r in rows)),
+           "valid_calls": rep["calls_valid"], "aggregate_agreement": rep["aggregate_agreement"], "weak_calibration": rep["weak_calibration"],
+           "per_call_label_equal_to_sequential_baseline": f"{same}/{len(rows)}",
+           "slot_seconds": {"p50": round(statistics.median(durs), 2) if durs else None, "p95": round(durs[int(0.95 * (len(durs) - 1))], 2) if durs else None, "max": round(durs[-1], 2) if durs else None},
+           "parser": contract.PARSER}
+    write_once(root / "concurrency_report.json", json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+def cmd_select_concurrency(cfg, a):
+    """Predeclared rule (non-study anchors only): among worker counts with 0 failed/interrupted slots, 150/150 valid calls,
+    aggregate agreement at least the sequential result, and peak GPU memory <= 92% on every visible GPU, choose the highest
+    throughput; a larger count must add >= 10% throughput over the best smaller passing count to be preferred."""
+    base = Path(cfg["scoring_root"]) / "concurrency"
+    gpu = {}
+    for n in a.counts:
+        f = Path(a.gpu_dir) / f"gpu_w{n}.csv"
+        peak = {}
+        if f.exists():
+            for line in f.read_text().splitlines():
+                p = [x.strip() for x in line.split(",")]
+                if len(p) >= 4 and p[0].isdigit():
+                    peak[p[0]] = max(peak.get(p[0], 0), int(p[2]))
+        gpu[n] = peak
+    rows = []
+    for n in a.counts:
+        rp = base / f"w{n}" / "concurrency_report.json"
+        if not rp.exists():
+            rows.append({"workers": n, "passed": False, "why": "no report (server failed to start or run crashed)"})
+            continue
+        r = load_json(rp)
+        total = 97887
+        why = []
+        if r["states"].get("completed_valid", 0) != 150:
+            why.append(f"valid calls {r['states'].get('completed_valid', 0)}/150")
+        if r["aggregate_agreement"] != "30/30":
+            why.append(f"aggregate agreement {r['aggregate_agreement']}")
+        sel_peak = {k: v for k, v in gpu[n].items() if k in a.gpus}
+        if any(v > 0.92 * total for v in sel_peak.values()):
+            why.append(f"peak GPU memory {sel_peak} > 92%")
+        rows.append({"workers": n, "passed": not why, "why": why, "throughput": r["throughput_calls_per_s"], "wall_s": r["wall_s"], "peak_gpu_mem_mib": sel_peak,
+                     "per_call_equal_to_sequential": r["per_call_label_equal_to_sequential_baseline"], "slot_seconds": r["slot_seconds"]})
+    chosen = None
+    for r in sorted((x for x in rows if x["passed"]), key=lambda x: x["workers"]):
+        if chosen is None or r["throughput"] >= 1.10 * chosen["throughput"]:
+            chosen = r
+    out = {"rule": select_rule_text(), "candidates": rows, "selected_workers": chosen["workers"] if chosen else None, "selected_throughput": chosen["throughput"] if chosen else None}
+    write_once(base / "concurrency_selection.json", json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+def select_rule_text():
+    return ("non-study anchors only; pass = 150/150 valid calls, 0 failed/interrupted, aggregate agreement 30/30, peak memory <= 92% of 97887 MiB on each used GPU; "
+            "choose the highest worker count whose throughput is >= 1.10x the best smaller passing count")
+
+
 def cmd_lock_draft(cfg, a):
     cal = Path(cfg["scoring_root"]) / "calibration" / VERSION / "calibration_report.json"
     for ex in cfg["executions"]:
@@ -205,6 +321,10 @@ def cmd_lock_draft(cfg, a):
                             "note": "the original strict_v1 report (weak_calibration by valid-call coverage only) is retained; format_tolerant_v2 re-parses the same raw replies offline; owner disposition recorded in owner_decisions"},
             "splitter_validation": {"report_sha256_in_splitter_lock": load_json(Path(cfg["repo_root"]) / "evaluation/studyB/splitter/splitter_lock.json")["validation_report_sha256"],
                                     "note": "report file is private evaluator evidence; verified on the evaluator laptop by hash; hand-built comparison covered 12 fixtures"},
+            "concurrency": {"selection": (load_json(Path(cfg["scoring_root"]) / "concurrency" / "concurrency_selection.json") if (Path(cfg["scoring_root"]) / "concurrency" / "concurrency_selection.json").exists() else "NOT RUN"),
+                            "selection_sha256": (sha256_file(Path(cfg["scoring_root"]) / "concurrency" / "concurrency_selection.json") if (Path(cfg["scoring_root"]) / "concurrency" / "concurrency_selection.json").exists() else None),
+                            "judge_server_record": (load_json(cfg["judge"]["server_record"]) if cfg["judge"].get("server_record") and Path(cfg["judge"]["server_record"]).exists() else None),
+                            "workers_locked": cfg["judge"].get("workers")},
             "inputs": {n: sha256_file(st / n) for n in ("protocol_lock.json", "frozen_manifest.json", "run_plan.csv", "attempts.csv", "case_inventory.csv")},
             "exposed_ids": sorted(exposed(cfg)), "overrides_file_sha256": sha256_file(ex["overrides"]) if ex.get("overrides") and Path(ex["overrides"]).exists() else None,
             "schedule": {"seed": X.SEED, "slots_per_prediction": 5, "algorithm": "see rcascore.extract.build_schedule", "seeds_per_call": [0, 1, 2, 3, 4]},
@@ -265,6 +385,9 @@ def cmd_prepare(cfg, a):
 
 def cmd_judge(cfg, a):
     J.check_model(cfg["judge"])
+    ok2, detail = verify_server_record(cfg)
+    if not ok2:
+        raise SystemExit("judge server does not match its record: " + detail)
     ex = next(e for e in cfg["executions"] if e["evaluation_id"] == a.evaluation_id)
     require_lock(cfg, ex)
     root = eval_root(cfg, ex)
@@ -350,6 +473,58 @@ def cmd_verify_transfer(cfg, a):
     return 0 if not r["problems"] else 3
 
 
+def cmd_review_materials(cfg, a):
+    """After the approved lock and extraction: blinded nonclinical review files + private key (restricted)."""
+    refs = load_references(cfg)
+    rows_by, roots = {}, {}
+    for ex in cfg["executions"]:
+        require_lock(cfg, ex)
+        roots[ex["evaluation_id"]] = eval_root(cfg, ex)
+        rows_by[ex["evaluation_id"]] = [json.loads(l) for l in open(roots[ex["evaluation_id"]] / "prediction_extraction.jsonl", encoding="utf-8")]
+    any_rows = next(iter(rows_by.values()))
+    unseen = {r["case_id"] for r in any_rows if r["stratum"] == "unseen"}
+    expo = {r["case_id"] for r in any_rows if r["stratum"] == "exposed"}
+    sample = RP.review_sample(unseen, expo)
+    ids = {r["case_id"] for r in sample}
+    out = Path(cfg["scoring_root"]) / "review"
+    for ev, (items, key) in RP.review_items(rows_by, refs, ids).items():
+        import io
+        b = io.StringIO()
+        w = csv.DictWriter(b, fieldnames=list(items[0]), lineterminator="\n")
+        w.writeheader()
+        w.writerows(items)
+        write_once(out / ev / "review_items_BLINDED.csv", b.getvalue())
+        write_once(out / ev / "review_key_PRIVATE.json", json.dumps(key, indent=1, sort_keys=True))
+        print(ev, "review items:", len(items), "(counts only)")
+    write_once(out / "review_sample_case_ids.json", json.dumps(sample, indent=1))
+    return 0
+
+
+def cmd_review_agreement(cfg, a):
+    """Judge vs nonclinical reviewer. Reads the completed reviewer CSV; never replaces official judge grades."""
+    ex = next(e for e in cfg["executions"] if e["evaluation_id"] == a.evaluation_id)
+    root = eval_root(cfg, ex)
+    key = load_json(Path(cfg["scoring_root"]) / "review" / ex["evaluation_id"] / "review_key_PRIVATE.json")
+    epr = {r["run_id"]: r for r in csv.DictReader(open(root / "analysis_outputs" / "endpoint_status.csv", encoding="utf-8"))}
+    rev = {r["item_id"]: r for r in csv.DictReader(open(a.reviewer_csv, encoding="utf-8"))}
+    pairs, rows, missing = [], [], 0
+    for iid, k in sorted(key.items()):
+        lab = (rev.get(iid, {}).get("reviewer_label_0_1_2") or "").strip()
+        j = epr[k["run_id"]]["ordinal"]
+        if lab not in ("0", "1", "2") or j in ("", None):
+            missing += 1
+            continue
+        pairs.append((int(float(j)), int(lab)))
+        rows.append({"item_id": iid, "case_id": k["case_id"], "judge": int(float(j)), "reviewer": int(lab), "ambiguous": rev[iid].get("ambiguous_Y_N", "")})
+    cross = {f"judge{a_}_rev{b}": sum(1 for x, y in pairs if x == a_ and y == b) for a_ in range(3) for b in range(3)}
+    res = {"evaluation_id": ex["evaluation_id"], "items_in_sample": len(key), "compared": len(pairs), "not_compared": missing,
+           "raw_agreement": (sum(x == y for x, y in pairs) / len(pairs)) if pairs else None, "linear_weighted_kappa": RP.weighted_kappa(pairs),
+           "cross_tab": cross, "note": "nonclinical reviewer; judge grades are not replaced; repeated source IDs are not independent subjects"}
+    write_once(Path(cfg["scoring_root"]) / "review" / ex["evaluation_id"] / "review_agreement.json", json.dumps({**res, "rows": rows}, indent=1))
+    print(json.dumps(res, indent=1))
+    return 0
+
+
 def cmd_status(cfg, a):
     for ex in cfg["executions"]:
         p = eval_root(cfg, ex) / "progress.json"
@@ -361,7 +536,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="rcascore", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config")
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for n in ("reparse-calibration", "preflight", "lock-draft", "lock-approve", "prepare-judging", "analyze", "status"):
+    for n in ("review-materials", "reparse-calibration", "preflight", "lock-draft", "lock-approve", "prepare-judging", "analyze", "status"):
         sp.add_parser(n)
     c = sp.add_parser("calibrate")
     c.add_argument("--overwrite-report", action="store_true")
@@ -371,6 +546,10 @@ def main(argv=None):
     for k in ("archive", "sha256", "extract-to", "receipt", "sender", "receiver"):
         v.add_argument("--" + k, required=True)
     v.add_argument("--manifest-sha256")
+    cr = sp.add_parser("concurrency-run"); cr.add_argument("--workers", type=int, required=True); cr.add_argument("--base-url", required=True)
+    sc = sp.add_parser("select-concurrency"); sc.add_argument("--counts", type=int, nargs="+", required=True); sc.add_argument("--gpu-dir", required=True)
+    sc.add_argument("--gpus", nargs="+", default=["2", "3"])
+    ra = sp.add_parser("review-agreement"); ra.add_argument("--evaluation-id", required=True); ra.add_argument("--reviewer-csv", required=True)
     j = sp.add_parser("judge")
     j.add_argument("--evaluation-id", required=True)
     a = ap.parse_args(argv)
@@ -378,7 +557,7 @@ def main(argv=None):
         return cmd_verify_transfer(None, a)
     cfg = load_cfg(a.config)
     contract.set_parser(cfg["judge"].get("parser", "strict_v1"))
-    fn = {"preflight": cmd_preflight, "reparse-calibration": cmd_reparse_calibration, "calibrate": cmd_calibrate, "lock-draft": cmd_lock_draft, "lock-approve": cmd_lock_approve,
+    fn = {"preflight": cmd_preflight, "review-materials": cmd_review_materials, "review-agreement": cmd_review_agreement, "concurrency-run": cmd_concurrency_run, "select-concurrency": cmd_select_concurrency, "reparse-calibration": cmd_reparse_calibration, "calibrate": cmd_calibrate, "lock-draft": cmd_lock_draft, "lock-approve": cmd_lock_approve,
           "prepare-judging": cmd_prepare, "bundle": cmd_bundle, "judge": cmd_judge, "analyze": cmd_analyze, "status": cmd_status}[a.cmd]
     return fn(cfg, a)
 
