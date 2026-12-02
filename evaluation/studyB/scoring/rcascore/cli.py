@@ -98,7 +98,7 @@ UPSTREAM_DIFFS = [
     "judge model: upstream gpt-5.1 via an OpenAI-compatible HTTPS proxy; here local gemma4:31b-it-bf16 via Ollama /api/chat (owner-selected third family)",
     "group size: upstream judges up to 5 cases per call (group_size=5); here exactly one case per call, rendered as 'Group 1 (Cases 1 to 1)' / 'Case 1'",
     "calls: upstream makes one call per group; here exactly five independent fresh-context calls per assessable prediction, seeds 0-4, median of >=3 valid (lower middle of four)",
-    "parser: upstream has none (prints the reply); here a strict parser (exactly one 'Case 1 ... score N' line, N in {0,1,2}), no salvage, invalid replies preserved",
+    "parser: upstream has none (prints the reply); here the locked parser is format_tolerant_v2: exactly one candidate 'Case 1' line carrying a label 0/1/2, either as '... score N' or in the label-only form '... : N'; no salvage; multiple, out-of-range or ambiguous replies stay invalid and are preserved (the original strict_v1 calibration result is retained)",
     "max_tokens: upstream sets 8192 in the script but its transport function does not send max_tokens; here num_predict=8192 is sent (locked)",
     "temperature 1 identical to upstream; no top_p/other sampling options sent by upstream; here num_ctx and seed additionally set and locked",
     "message text: upstream strips system and user prompt (str.strip()); here the same strip is applied; the system prompt text is byte-identical",
