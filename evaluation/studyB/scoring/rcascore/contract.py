@@ -53,7 +53,51 @@ _LINE = re.compile(r"^[\s>*_`#-]*(?:\d+\s*\.\s*)?\**\s*Case\s+1\b(?P<rest>[^\n]*
 _SCORE = re.compile(r"score\s*[:=：]?\s*[\*_`\[(]*\s*(?P<v>[^\s;.,)\]*_`]+)", re.IGNORECASE)
 
 
-def parse_reply(content: str):
+PARSER = "strict_v1"   # set from the locked judge config at CLI start: strict_v1 | format_tolerant_v2
+_TAIL = re.compile(r":\s*[\*_`\[(]*\s*(?P<v>[^\s;.,)\]*_`:]+)\s*[\*_`\])]*\s*[;.]?\s*$")
+
+
+def set_parser(name: str):
+    global PARSER
+    if name not in ("strict_v1", "format_tolerant_v2"):
+        raise ValueError(f"unknown parser {name!r}")
+    PARSER = name
+
+
+def parse_reply(content: str, parser: str | None = None):
+    return _parse_v2(content) if (parser or PARSER) == "format_tolerant_v2" else _parse_v1(content)
+
+
+def _parse_v2(content: str):
+    """format_tolerant_v2: identical to strict_v1, plus accepts the label-only form 'Case 1 - <name>: N' (the official
+    'score' keyword omitted). Still exactly one candidate line, label must be 0/1/2, no salvage of anything else."""
+    if not isinstance(content, str) or not content.strip():
+        return None, "empty_reply"
+    cands = []
+    for m in _LINE.finditer(content):
+        rest = m.group("rest")
+        if _SCORE.search(rest):
+            cands.append(("score", rest))
+        elif _TAIL.search(rest):
+            cands.append(("tail", rest))
+    if not cands:
+        return None, "no_score_line"
+    if len(cands) > 1:
+        return None, "multiple_score_lines"
+    kind, rest = cands[0]
+    if kind == "score":
+        sm = list(_SCORE.finditer(rest))
+        if len(sm) != 1:
+            return None, "multiple_scores_in_line"
+        v = sm[0].group("v")
+    else:
+        v = _TAIL.search(rest).group("v")
+    if v in ("0", "1", "2"):
+        return int(v), "ok"
+    return None, "label_out_of_contract"
+
+
+def _parse_v1(content: str):
     """Return (label, reason). label in {0,1,2} or None. Strict: exactly one score line for Case 1."""
     if not isinstance(content, str) or not content.strip():
         return None, "empty_reply"

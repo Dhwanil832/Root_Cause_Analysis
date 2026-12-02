@@ -46,6 +46,17 @@ class Contract(unittest.TestCase):
                          ("1. Case 2 - Alpha: score 2;", "no_score_line")]:
             self.assertEqual(p(bad), (None, why), bad)
 
+    def test_parser_v2_label_only_form(self):
+        v1, v2 = lambda c: contract.parse_reply(c, "strict_v1"), lambda c: contract.parse_reply(c, "format_tolerant_v2")
+        for c, want in [("Group 1:\n1. Case 1 - Bone cancer: 1", 1), ("Group 1:\n1. Case 1 - Primary hypertension: 2", 2),
+                        ("1. Case 1 - Stage 2 disease: 0;", 0), ("1. Case 1 - Alpha: **2**", 2), (GOOD.format(2), 2)]:
+            self.assertEqual(v2(c)[0], want, c)
+        self.assertIsNone(v1("Group 1:\n1. Case 1 - Bone cancer: 1")[0])          # strict_v1 behaviour preserved
+        for bad, why in [("1. Case 1 - Alpha: 3", "label_out_of_contract"), ("1. Case 1 - Alpha: 1 or 2", "no_score_line"), ("1. Case 1 - Alpha: 1/2", "label_out_of_contract"),
+                         ("1. Case 1 - Alpha: 1\n1. Case 1 - Alpha: 2", "multiple_score_lines"), ("1. Case 1 - Alpha: 1\n" + GOOD.format(2), "multiple_score_lines"),
+                         ("", "empty_reply"), ("Case 1 had no label", "no_score_line")]:
+            self.assertEqual(v2(bad), (None, why), bad)
+
     def test_pair_agreement(self):
         self.assertEqual(contract.pair_agreement([1, 1, 2, None, None]), (1, 3))
 

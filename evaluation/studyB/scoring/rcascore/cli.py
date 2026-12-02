@@ -158,6 +158,26 @@ def cmd_calibrate(cfg, a):
     return 0
 
 
+def cmd_reparse_calibration(cfg, a):
+    """Offline: re-parse the EXISTING raw calibration replies with the configured parser. No judge calls; original journal untouched."""
+    import sqlite3
+    from . import calibration as C2
+    root = Path(cfg["scoring_root"]) / "calibration" / VERSION
+    anchors = load_json(root / "anchors_selected.json")["anchors"]
+    db = sqlite3.connect(f"file:{root / 'journal.sqlite'}?mode=ro", uri=True)
+    labels = {}
+    for oid, ci, raw in db.execute("select opaque_id, call_index, raw_path from slots where raw_path is not null"):
+        env = json.loads((root / raw).read_bytes())
+        lab, _ = contract.parse_reply((env.get("message") or {}).get("content", ""))
+        labels.setdefault(oid, {})[ci] = lab
+    rep = C2.report(anchors, labels)
+    rep["parser"] = contract.PARSER
+    out = root / f"calibration_report_{contract.PARSER}.json"
+    write_once(out, json.dumps(rep, indent=1))
+    print(json.dumps({k: v for k, v in rep.items() if k != "rows"}, indent=1))
+    return 0
+
+
 def cmd_lock_draft(cfg, a):
     cal = Path(cfg["scoring_root"]) / "calibration" / VERSION / "calibration_report.json"
     for ex in cfg["executions"]:
@@ -170,7 +190,7 @@ def cmd_lock_draft(cfg, a):
             "official_judge": {"upstream_commit": cfg["upstream_commit"], "evaluate_Medical_py_sha256": cfg["upstream_judge_sha256"],
                                "system_prompt_sha256": sha256_file(PKG / "official_system_prompt.txt"),
                                "input_policy": cfg["judge"].get("input_policy"), "group_size_adaptation": 1,
-                               "parser": "rcascore.contract.parse_reply (strict, no salvage)"},
+                               "parser": cfg["judge"].get("parser", "strict_v1"), "parser_note": "strict_v1: exactly one 'Case 1 ... score N' line; format_tolerant_v2 additionally accepts the label-only 'Case 1 - name: N' form; both reject multiple/out-of-range/ambiguous replies"},
             "upstream_differences": UPSTREAM_DIFFS,
             "upstream_transport_file": {"path": "utils/public_function.py (pristine git object at the pinned commit; the executed P-arm clone is locally patched by gos_local.patch)", "sha256": cfg.get("upstream_public_function_sha256")},
             "owner_decisions": {"input_policy": "prediction_plus_report (approved 2026-12-02 in chat); judge settings, single-case rendering and strict parser approved subject to calibration"},
@@ -334,7 +354,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="rcascore", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config")
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for n in ("preflight", "lock-draft", "lock-approve", "prepare-judging", "analyze", "status"):
+    for n in ("reparse-calibration", "preflight", "lock-draft", "lock-approve", "prepare-judging", "analyze", "status"):
         sp.add_parser(n)
     c = sp.add_parser("calibrate")
     c.add_argument("--overwrite-report", action="store_true")
@@ -350,7 +370,8 @@ def main(argv=None):
     if a.cmd == "verify-transfer":
         return cmd_verify_transfer(None, a)
     cfg = load_cfg(a.config)
-    fn = {"preflight": cmd_preflight, "calibrate": cmd_calibrate, "lock-draft": cmd_lock_draft, "lock-approve": cmd_lock_approve,
+    contract.set_parser(cfg["judge"].get("parser", "strict_v1"))
+    fn = {"preflight": cmd_preflight, "reparse-calibration": cmd_reparse_calibration, "calibrate": cmd_calibrate, "lock-draft": cmd_lock_draft, "lock-approve": cmd_lock_approve,
           "prepare-judging": cmd_prepare, "bundle": cmd_bundle, "judge": cmd_judge, "analyze": cmd_analyze, "status": cmd_status}[a.cmd]
     return fn(cfg, a)
 
