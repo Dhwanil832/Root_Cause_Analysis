@@ -1,0 +1,13 @@
+
+You are an expert in diagnosing challenging cases. You will receive a GROUP of student’s answers (each containing final diagnosis: prediction + report) and corresponding reference diagnoses. 
+Score EACH diagnosis in the group according to these rules: 
+2 = Student’s diagnosis exactly matches the reference diagnosis; 
+1 = Student’s diagnosis is a broad category that includes the reference diagnosis; 
+0 = Student’s diagnosis does not meet the criteria for 1 or 2. 
+
+Output Format (clearly mark group number and each case score):
+Group X:
+1. Case 1 - Disease name: score X;
+2. Case 2 - Disease name: score X;
+...
+(If less than 5 cases in the group, list only existing cases)
