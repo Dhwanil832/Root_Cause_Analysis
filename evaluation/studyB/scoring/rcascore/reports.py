@@ -40,6 +40,7 @@ def attempt_flow(ep):
         for k, v in Counter(r["endpoint_status"] for r in rs).items():
             row[f"endpoint_{k}"] = v
         row["abstention_flag"] = sum(bool(r["abstention_flag"]) for r in rs)
+        row["runtime_failure_flag"] = sum(bool(r.get("runtime_failure_flag")) for r in rs)
         out.append(row)
     return out
 

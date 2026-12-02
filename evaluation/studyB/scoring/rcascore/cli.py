@@ -103,8 +103,12 @@ def cmd_preflight(cfg, a):
     chk("official system prompt hash", sha256_file(PKG / "official_system_prompt.txt") == cfg["official_system_prompt_file_sha256"])
     up = Path(cfg.get("upstream_judge_py", ""))
     chk("upstream evaluate_Medical.py hash", up.exists() and sha256_file(up) == cfg["upstream_judge_sha256"], str(up))
-    pf = Path(cfg.get("upstream_public_function_py", ""))
-    chk("upstream utils/public_function.py hash (transport: strips system/user, no max_tokens)", pf.exists() and sha256_file(pf) == cfg["upstream_public_function_sha256"], str(pf))
+    clone = cfg.get("upstream_clone_dir", "")
+    head = subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    chk("paper-code clone is at the pinned upstream commit", head == cfg["upstream_commit"], head[:12])
+    show = subprocess.run(["git", "-C", clone, "show", f"{cfg['upstream_commit']}:utils/public_function.py"], capture_output=True)
+    chk("pristine upstream utils/public_function.py hash (git object at the pinned commit; the working copy is locally patched)",
+        show.returncode == 0 and sha256_bytes(show.stdout) == cfg["upstream_public_function_sha256"])
     refs = load_references(cfg)
     chk("reference join (unique, complete)", len(refs) == cfg.get("expected_cases", 138), f"{len(refs)} ids; texts never printed")
     chk("exposed ids subset of cases", exposed(cfg) <= set(refs), f"{len(exposed(cfg))} exposed")
@@ -126,13 +130,18 @@ def cmd_preflight(cfg, a):
 
 
 def cmd_calibrate(cfg, a):
-    anchors = load_json(cfg["anchors_path"])["anchors"]
+    pool = load_json(cfg["anchors_path"])["pool"]
     refs = load_references(cfg)
-    flagged = CAL.overlap_with_references(anchors, refs)
-    print(f"anchor/reference overlap flags (ids only): {flagged}")
-    if flagged:
-        print("STOP: replace flagged anchors before judge access (A6: anchors must be disjoint from study IDs)")
-        return 2
+    anchors, excluded = CAL.select_anchors(pool, refs)
+    print(f"candidate pool {len(pool)}; excluded for overlap with study reference text (ids only): {excluded}")
+    print("selected per class:", {c: sum(1 for x in anchors if x["expected"] == c) for c in CAL.CLASSES})
+    croot = Path(cfg["scoring_root"]) / "calibration" / VERSION
+    croot.mkdir(parents=True, exist_ok=True)
+    sel_path = croot / "anchors_selected.json"
+    if not sel_path.exists():
+        atomic_write(sel_path, json.dumps({"pool_sha256": sha256_file(cfg["anchors_path"]), "excluded_overlap": excluded, "anchors": anchors}, indent=1, ensure_ascii=False))
+    elif load_json(sel_path)["anchors"] != anchors:
+        raise SystemExit("selected anchor set differs from the one already used in this calibration directory")
     J.check_model(cfg["judge"])
     root = Path(cfg["scoring_root"]) / "calibration" / VERSION
     jr = Journal(root)
@@ -163,10 +172,10 @@ def cmd_lock_draft(cfg, a):
                                "input_policy": cfg["judge"].get("input_policy"), "group_size_adaptation": 1,
                                "parser": "rcascore.contract.parse_reply (strict, no salvage)"},
             "upstream_differences": UPSTREAM_DIFFS,
-            "upstream_transport_file": {"path": "utils/public_function.py", "sha256": cfg.get("upstream_public_function_sha256")},
+            "upstream_transport_file": {"path": "utils/public_function.py (pristine git object at the pinned commit; the executed P-arm clone is locally patched by gos_local.patch)", "sha256": cfg.get("upstream_public_function_sha256")},
             "owner_decisions": {"input_policy": "prediction_plus_report (approved 2026-12-02 in chat); judge settings, single-case rendering and strict parser approved subject to calibration"},
             "reference": {"csv_sha256": cfg["source_csv_sha256"], "column": "Final Diagnosis", "join": "DA-<id> exact"},
-            "calibration": {"anchors_sha256": sha256_file(cfg["anchors_path"]),
+            "calibration": {"anchors_pool_sha256": sha256_file(cfg["anchors_path"]), "anchors_selected_sha256": (sha256_file(cal.parent / "anchors_selected.json") if (cal.parent / "anchors_selected.json").exists() else None),
                             "report_sha256": sha256_file(cal) if cal.exists() else None,
                             "report_flags": load_json(cal)["triggered_conditions"] if cal.exists() else "NOT RUN"},
             "inputs": {n: sha256_file(st / n) for n in ("protocol_lock.json", "frozen_manifest.json", "run_plan.csv", "attempts.csv", "case_inventory.csv")},

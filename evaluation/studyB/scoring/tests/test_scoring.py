@@ -150,6 +150,10 @@ class Extraction(unittest.TestCase):
             self.assertEqual(rows["c5__B3__r0"]["endpoint_class"], "ambiguous_review_required")
             self.assertEqual(rows["c1__P__r0"]["endpoint_class"], "no_assessable_prediction")    # schema crash analogue
             self.assertEqual(rows["c9__B3__r0"]["endpoint_class"], "not_attempted")
+            self.assertTrue(rows["c4__B3__r0"]["exit_code"] == "0" and not rows["c4__B3__r0"]["runtime_failure_flag"])   # status alone is not a failure flag
+            (st / "runs" / "c1__B3__r0" / "errors.jsonl").write_text('{"e":1}\n')
+            r1 = {r["run_id"]: r for r in extract.run_extraction(st, set(), Path(d) / "out2.jsonl")}["c1__B3__r0"]
+            self.assertTrue(r1["runtime_failure_flag"]); self.assertEqual(r1["endpoint_class"], "assessable")    # crash flag never discards a real answer
 
     def test_schedule_determinism_and_shape(self):
         with tempfile.TemporaryDirectory() as d:
@@ -438,16 +442,26 @@ class WireFormat(unittest.TestCase):
         self.assertEqual(s, contract.SYSTEM_PROMPT.strip()); self.assertFalse(u.startswith("\n")); self.assertFalse(u.endswith("\n"))
         self.assertTrue(u.startswith("Group 1 (Cases 1 to 1):"))
 
-    def test_private_anchor_set_if_present(self):
-        p = Path(__file__).resolve().parents[4] / "rca_gos_scoring" / "calibration" / "anchors_v1.json"
+    def test_anchor_pool_selection(self):
+        pool = [{"anchor_id": f"P-{e}-{i:02d}", "prediction": f"pred{e}{i}x", "reference": f"ref{e}{i}x", "expected": e} for e in (2, 1, 0) for i in range(1, 21)]
+        refs = {"c1": "ref22x", "c2": "xx pred05x yy"}                 # flags P-2-02 (reference) and P-0-05? no: pred05x text only matches expected-0 id 5
+        sel, ex = calibration.select_anchors(pool, refs)
+        self.assertEqual({c: sum(a["expected"] == c for a in sel) for c in (2, 1, 0)}, {2: 10, 1: 10, 0: 10})
+        self.assertTrue(ex); self.assertFalse({a["anchor_id"] for a in sel} & {i for i, _ in ex})
+        for c in (2, 1, 0):
+            self.assertEqual(sorted({a["report_style"] for a in sel if a["expected"] == c}), sorted(calibration.STYLES))
+        self.assertEqual(sel, calibration.select_anchors(pool, refs)[0])   # deterministic
+        self.assertTrue(any(a["report"] == "" for a in sel)); self.assertTrue(any(len(a["report"]) > 300 for a in sel))
+        sel2, _ = calibration.select_anchors(pool[:8] + pool[20:], refs)   # too few candidates -> fewer than 30, never padded
+        self.assertLess(len(sel2), 30)
+
+    def test_private_pool_file_if_present(self):
+        p = Path(__file__).resolve().parents[4] / "rca_gos_scoring" / "calibration" / "anchors_v2_pool.json"
         if not p.exists():
-            self.skipTest("anchors not present")
-        A = json.load(open(p))["anchors"]
-        self.assertEqual(len(A), 30)
-        for c in (0, 1, 2):
-            sub = [a for a in A if a["expected"] == c]
-            self.assertEqual(len(sub), 10); self.assertEqual(len({a["report_style"] for a in sub}), 5)
-        self.assertTrue(any(a["report"] == "" for a in A)); self.assertTrue(any(len(a["report"]) > 300 for a in A))
+            self.skipTest("pool not present")
+        P = json.load(open(p))["pool"]
+        self.assertEqual({e: sum(a["expected"] == e for a in P) for e in (2, 1, 0)}, {2: 20, 1: 20, 0: 20})
+        self.assertEqual(len({a["anchor_id"] for a in P}), 60)
 
 
 if __name__ == "__main__":

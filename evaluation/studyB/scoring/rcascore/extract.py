@@ -34,7 +34,12 @@ def extract_one(study: Path, plan_row: dict, attempts: list, exposed_ids: set):
            "native_status": primary["status"] if primary else "not_attempted",
            "operational_stop": primary["operational_stop"] if primary else "", "answer": None, "report": None,
            "answer_report_source": None, "final_response_sha256": None, "abstention_flag": False,
+           "exit_code": primary["exit_code"] if primary else "", "runtime_failure_flag": False, "errors_jsonl_bytes": None,
            "ambiguity": None, "endpoint_class": None}
+    if primary is not None:
+        ej = study / "runs" / rid / "errors.jsonl"
+        row["errors_jsonl_bytes"] = ej.stat().st_size if ej.exists() else None
+        row["runtime_failure_flag"] = primary["exit_code"] not in ("0", "") or bool(row["errors_jsonl_bytes"])
     if primary is None:
         row["endpoint_class"] = "not_attempted"  # unresolved: never a known failure
         return row
@@ -121,6 +126,7 @@ def endpoint_rows(rows, aggregates: dict, overrides: dict, oid_of: dict):
             status = "not_attempted_unresolved"
         out.append({"run_id": r["run_id"], "case_id": r["case_id"], "arm": r["arm"], "stratum": r["stratum"],
                     "native_status": r["native_status"], "abstention_flag": r["abstention_flag"],
+                    "exit_code": r.get("exit_code", ""), "runtime_failure_flag": r.get("runtime_failure_flag", False),
                     "endpoint_status": status, "ordinal": ordinal, "exact": exact, "relevant": rel,
                     "override_reason": ov["reason"] if ov else ""})
     return out

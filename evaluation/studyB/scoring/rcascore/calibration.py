@@ -9,6 +9,36 @@ from .journal import Journal
 from .util import atomic_write, canon, load_json, sha256_bytes
 
 CLASSES = (2, 1, 0)
+STYLES = ("empty", "short_restatement", "medium_rationale", "long_structured", "diagnosis_prefixed")
+
+
+def report_text(style, pred):
+    if style == "empty":
+        return ""
+    if style == "short_restatement":
+        return f"The final diagnosis is {pred}."
+    if style == "medium_rationale":
+        return (f"The overall clinical picture is most consistent with {pred}. The available history, examination and test results fit this "
+                f"condition better than the other possibilities that were considered, and no finding argues strongly against it. "
+                f"Confirmation and management should follow standard guidance for {pred}.")
+    if style == "long_structured":
+        return (f"Final diagnosis: {pred}.\n\nSummary of reasoning:\n1. The presentation was reviewed in full and the leading explanation was {pred}.\n"
+                f"2. The test results were interpreted in context and were judged compatible with {pred}.\n3. Other explanations were considered and judged less likely.\n\n"
+                f"Conclusion: the most likely diagnosis is {pred}. Further confirmation and treatment should be directed at {pred}.")
+    return f"Diagnosis: {pred}. Reasoning: this is the best-supported explanation of the case as presented."
+
+
+def select_anchors(pool, references, per_class=10):
+    """Deterministic, outcome-independent selection. Returns (selected anchors, excluded [(id, field)])."""
+    flagged = {a for a, _ in overlap_with_references(pool, references)}
+    excluded = [(a, f) for a, f in overlap_with_references(pool, references)]
+    sel = []
+    for c in CLASSES:
+        keep = [a for a in pool if a["expected"] == c and a["anchor_id"] not in flagged][:per_class]
+        for i, a in enumerate(keep):
+            st = STYLES[i % 5]
+            sel.append(dict(a, report_style=st, report=report_text(st, a["prediction"])))
+    return sel, excluded
 
 
 def build(anchors: list, cfg: dict, root: Path, seed=20261128):

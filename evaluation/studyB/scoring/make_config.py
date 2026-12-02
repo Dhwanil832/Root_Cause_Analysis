@@ -16,8 +16,8 @@ if not hit[0]["digest"].startswith(a.digest_prefix): sys.exit(f"digest {hit[0]['
 ex.pop("_comment")
 ex.update(repo_root=str(R), scoring_root=str(R / "rca_gos_scoring"), source_csv=str(R / "rca_gos_eval/studyB-source/test_set.csv"),
           upstream_judge_py=str(R / "rca_gos_eval/studyB-source/gos_repo_patched/evaluate_Medical.py"),
-          upstream_public_function_py=str(R / "rca_gos_eval/studyB-source/gos_repo_patched/utils/public_function.py"),
-          anchors_path=str(R / "rca_gos_scoring/calibration/anchors_v1.json"))
+          upstream_clone_dir=str(R / "rca_gos_eval/studyB-source/gos_repo_patched"),
+          anchors_path=str(R / "rca_gos_scoring/calibration/anchors_v2_pool.json"))
 ex["judge"].update(model=a.judge_model, model_digest=hit[0]["digest"], input_policy=a.input_policy, workers=a.workers)
 for e in ex["executions"]: e["study_dir"] = str(R / "rca_gos_eval" / e["evaluation_id"])
 Path(a.out).parent.mkdir(parents=True, exist_ok=True); Path(a.out).write_text(json.dumps(ex, indent=1))
